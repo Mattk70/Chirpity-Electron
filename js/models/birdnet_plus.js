@@ -12,6 +12,10 @@ try {
   // Rethrow
   throw(e)
 }
+const { CoreMLRunner } = require("./coreml-runner.cjs");
+let helperPath = process.resourcesPath + "/coreml-runner";
+let modelPth = process.resourcesPath + "/BirdNET+_V3.0_Global_12K_FP16.mlpackage";
+let runner = new CoreMLRunner(helperPath, modelPth);
 const fs = require("node:fs");
 const path = require("node:path");
 let inputTensor = null;
@@ -33,9 +37,10 @@ let modelPath;
 function ensureBuffers(force) {
   if (!inputTensor || force) {
     inputData = new Float32Array(batchSize * chunkLength);
-    inputTensor = new ort.Tensor('float32', inputData, [batchSize, chunkLength]);
+    inputTensor = inputData;
   }
 }
+
 
 /**
  * Create the shared BirdNET3 inference session for the requested backend and batch size.
@@ -117,10 +122,10 @@ onmessage = async (e) => {
           ensureBuffers(true);
           const model = data.model;
           numClasses = model === 'birdnet+' ? 11725 : 11560;
-          await loadModel(model, backend, batchSize);
-          if (backend === 'webgpu') {
-            await session.run({ input: inputTensor }); // capture pass
-          }
+          // await loadModel(model, backend, batchSize);
+          // if (backend === 'webgpu') {
+          //   await session.run({ input: inputTensor }); // capture pass
+          // }
           DEBUG && console.log(
               `Using backend: ${backend}`,`Model received load instruction. Using batch size ${batchSize}`
             );
@@ -196,7 +201,7 @@ const createAudioTensorBatch = (audioArray) => {
   }
   // audioArray.length < batchSize just leaves trailing rows zeroed — fine,
   // shape stays [batchSize, chunkLength] every time.
-  return inputTensor; // SAME tensor instance every call, contents mutated in place
+  return inputData; // SAME tensor instance every call, contents mutated in place
 };
 
 /**
@@ -229,12 +234,12 @@ async function predictBatch(audio, keys, selection, queryMode) {
     const batchedEmbeds  = Array.from({ length });
     const batchedIndices  = Array.from({ length });
     const batchedProbs  = Array.from({ length });
-    const prediction = await session.run({ input: audio })
-    const flatID = prediction.predictions.data; // Float32Array
-    const flatEmbeds = prediction.embeddings_out.data;
-    const dim = prediction.embeddings_out.dims[1]
-    prediction.predictions.dispose();
-    prediction.embeddings_out.dispose();
+    const prediction = await runner.predict(audio, 1, 96000); // batch=1, samples=96000
+    const flatID = prediction.predictions; // Float32Array
+    const flatEmbeds = prediction.embeddings;
+    const dim = prediction.embeddings.length;
+    // prediction.predictions.dispose();
+    // prediction.embeddings_out.dispose();
 
     if (selection) {
       // Track the highest score seen for each class across all batch items.

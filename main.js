@@ -566,6 +566,7 @@ if (!gotTheLock) {
 
 // This method will be called when Electron has finished loading
 app.whenReady().then(async () => {
+  console.log("App is ready, resources path is ", process.resourcesPath);
   // Update the userData path for portable app
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     app.setPath(
