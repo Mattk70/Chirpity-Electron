@@ -234,7 +234,7 @@ async function predictBatch(audio, keys, selection, queryMode) {
     const batchedEmbeds  = Array.from({ length });
     const batchedIndices  = Array.from({ length });
     const batchedProbs  = Array.from({ length });
-    const prediction = await runner.predict(audio, 16, 96000); // batch=16, samples=96000
+    const prediction = await runner.predict(audio, 1, 96000); // batch=1, samples=96000
     const flatID = prediction.predictions; // Float32Array
     const flatEmbeds = prediction.embeddings;
     const dim = prediction.embeddings.length;
