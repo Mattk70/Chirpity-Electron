@@ -14,7 +14,7 @@ try {
 }
 const { CoreMLRunner } = require("./coreml-runner.cjs");
 let helperPath = process.resourcesPath + "/coreml-runner";
-let modelPth = process.resourcesPath + "/BirdNET+_V3.0_Global_12K_FP16.mlpackage";
+let modelPth = process.resourcesPath + "/model_fp16.mlpackage";
 let runner = new CoreMLRunner(helperPath, modelPth);
 const fs = require("node:fs");
 const path = require("node:path");
@@ -59,7 +59,7 @@ async function loadModel(model, backend, batchSize) {
   const gpu = backend === 'webgpu';
   const providers = gpu ? ['webgpu'] : ['cpu'];
   const freeDimensionOverrides = { 'batch': batchSize };
-  const   preferredOutputLocation = {
+  const   preferdedOutputLocation = {
     'predictions': 'cpu',
     'embeddings_out': 'cpu',
   }
@@ -234,11 +234,11 @@ async function predictBatch(audio, keys, selection, queryMode) {
     const batchedEmbeds  = Array.from({ length });
     const batchedIndices  = Array.from({ length });
     const batchedProbs  = Array.from({ length });
-    const prediction = await runner.predict(audio, 1, 96000); // batch=1, samples=96000
+    const prediction = await runner.predict(audio, 16, 96000); // batch=16, samples=96000
     const flatID = prediction.predictions; // Float32Array
     const flatEmbeds = prediction.embeddings;
     const dim = prediction.embeddings.length;
-    // prediction.predictions.dispose();
+    // prediction.predictions.dispose();§
     // prediction.embeddings_out.dispose();
 
     if (selection) {
