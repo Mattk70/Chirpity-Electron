@@ -49,7 +49,7 @@ async function createEmbeddingTable(db, path, dim){
  * @throws {Error} If a filesystem or database error occurs while writing; on such errors the binary store and DB are rolled back to their prior state.
  */
 async function storeEmbeddings({db, dbMutex, fileID, embeddings, keys}) {
-  return;
+
   const emLength = embeddings.length;
   if ( ! emLength || emLength !== keys.length) {
     throw new Error('No Embeddings or Embeddings and key array mismatch:', emLength);

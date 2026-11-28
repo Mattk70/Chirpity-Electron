@@ -14,7 +14,7 @@ try {
 }
 const { CoreMLRunner } = require("./coreml-runner.cjs");
 let helperPath = process.resourcesPath + "/coreml-runner";
-let modelPth = process.resourcesPath + "/model_fp16.mlpackage";
+let modelPth = process.resourcesPath + "/model_fp16.mlmodelc";
 let runner = new CoreMLRunner(helperPath, modelPth);
 const fs = require("node:fs");
 const path = require("node:path");
@@ -235,11 +235,8 @@ async function predictBatch(audio, keys, selection, queryMode) {
     const batchedIndices  = Array.from({ length });
     const batchedProbs  = Array.from({ length });
     const prediction = await runner.predict(audio, 8, 96000); // batch=8, samples=96000
-    const flatID = prediction.predictions; // Float32Array
-    const flatEmbeds = prediction.embeddings;
-    const dim = prediction.embeddings.length;
-    // prediction.predictions.dispose();§
-    // prediction.embeddings_out.dispose();
+    const {batch, embeddings: flatEmbeds, predictions: flatID} = prediction;
+    const dim = flatEmbeds.length / batch;
 
     if (selection) {
       // Track the highest score seen for each class across all batch items.
@@ -276,7 +273,6 @@ async function predictBatch(audio, keys, selection, queryMode) {
       const bOffset = b * dim;
       const scores = flatID.subarray(offset, offset + numClasses);
       const embedding = flatEmbeds.subarray(bOffset, bOffset + dim);
-      const t0 = Date.now();
       const {probs, idx} = topKProbs(scores);
       batchedIndices[b] = idx;
       batchedProbs[b] = probs;
