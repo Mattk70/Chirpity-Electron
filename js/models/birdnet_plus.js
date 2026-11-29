@@ -16,7 +16,6 @@ const { CoreMLRunner } = require("./coreml-runner.cjs");
 let helperPath = process.resourcesPath + "/coreml-runner";
 let modelPth = process.resourcesPath + "/model_fp16.mlmodelc";
 let runner = new CoreMLRunner(helperPath, modelPth);
-const fs = require("node:fs");
 const path = require("node:path");
 let inputTensor = null;
 let inputData = null;   // persistent Float32Array backing the tensor
@@ -234,7 +233,7 @@ async function predictBatch(audio, keys, selection, queryMode) {
     const batchedEmbeds  = Array.from({ length });
     const batchedIndices  = Array.from({ length });
     const batchedProbs  = Array.from({ length });
-    const prediction = await runner.predict(audio, 8, 96000); // batch=8, samples=96000
+    const prediction = await runner.predict(audio, 16, 96000); // batch=16, samples=96000
     const {batch, embeddings: flatEmbeds, predictions: flatID} = prediction;
     const dim = flatEmbeds.length / batch;
 

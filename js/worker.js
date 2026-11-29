@@ -1877,7 +1877,7 @@ const prepResultsStatement = async (
     score,
     duration, 
     filestart, 
-    file, 
+    file,
     archiveName,
     fileID,
     position, 
