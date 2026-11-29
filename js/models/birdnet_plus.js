@@ -13,15 +13,26 @@ try {
   throw(e)
 }
 const { CoreMLRunner } = require("./coreml-runner.cjs");
-let helperPath = process.resourcesPath + "/coreml-runner";
-let modelPth = process.resourcesPath + "/model_fp16.mlmodelc";
-let runner = new CoreMLRunner(helperPath, modelPth);
+const fs = require("node:fs");
 const path = require("node:path");
+const { execFile } = require("node:child_process");
+const https = require("node:https");
+const { promisify } = require("node:util");
+const { pipeline } = require("node:stream/promises");
+const { Transform } = require("node:stream");
+const execFileAsync = promisify(execFile);
+
+const ONNX_FILENAME = "BirdNET+_V3.0_Global_12K_FP16_conv1d_powfix.onnx";
+const COREML_ARCHIVE_FILENAME = "birdnet-plus-coreml-macos-arm64.tar.gz";
+const IS_APPLE_SILICON = process.platform === "darwin" && process.arch === "arm64";
+const CACHE_LOCK_TIMEOUT = 2 * 60 * 1000;
+const MODEL_SAMPLE_COUNT = 96000;
 let inputTensor = null;
 let inputData = null;   // persistent Float32Array backing the tensor
 let predictionQueue = Promise.resolve();
 
 let session = null;
+let runner = null;
 let currentGeneration = 0;
 let cancelled = false;
 let backend;
@@ -32,33 +43,241 @@ let numClasses;
 const DEBUG = false;
 let modelPath;
 
+function getReleaseResponse(url, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, response => {
+      const status = response.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        response.resume();
+        if (redirects >= 10 || !response.headers.location) {
+          reject(new Error("BirdNET+ download exceeded the redirect limit"));
+          return;
+        }
+        const redirectedUrl = new URL(response.headers.location, url);
+        const trustedHost = redirectedUrl.hostname === "github.com" ||
+          redirectedUrl.hostname.endsWith(".githubusercontent.com");
+        if (redirectedUrl.protocol !== "https:" || !trustedHost) {
+          reject(new Error("BirdNET+ download redirected to an untrusted URL"));
+          return;
+        }
+        getReleaseResponse(redirectedUrl, redirects + 1).then(resolve, reject);
+        return;
+      }
+      if (status !== 200) {
+        response.resume();
+        reject(new Error(`BirdNET+ download failed (HTTP ${status})`));
+        return;
+      }
+      resolve(response);
+    });
+    request.on("error", reject);
+    request.setTimeout(120_000, () => {
+      request.destroy(new Error("BirdNET+ download timed out"));
+    });
+  });
+}
+
 // Create input tensor only once
 function ensureBuffers(force) {
   if (!inputTensor || force) {
-    inputData = new Float32Array(batchSize * chunkLength);
+    inputData = new Float32Array(batchSize * MODEL_SAMPLE_COUNT);
     inputTensor = inputData;
   }
 }
 
 
 /**
- * Create the shared BirdNET3 inference session for the requested backend and batch size.
+ * Download and cache the platform-specific BirdNET+ runtime files from this app's GitHub release.
  *
- * @param {string} _mpath - Reserved model-path argument; the bundled BirdNET3 model is used.
+ * @param {string} modelCachePath - App model-cache directory under the user's data directory.
+ * @param {string} appVersion - Version of the app, used to pin the release asset.
+ * @returns {Promise<string>} Path to the cached model directory.
+ */
+async function ensureModelFiles(modelCachePath, appVersion) {
+  if (!modelCachePath) {
+    throw new Error("BirdNET+ model cache path was not provided");
+  }
+  if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(appVersion || "")) {
+    throw new Error(`Invalid app version for BirdNET+ model download: ${appVersion}`);
+  }
+
+  const releaseTag = `v${appVersion}`;
+  const cacheDirectory = path.join(modelCachePath, "birdnet-plus", releaseTag);
+  const modelFile = path.join(cacheDirectory, ONNX_FILENAME);
+  const helperFile = path.join(cacheDirectory, "coreml-runner");
+  const coreMLModelPath = path.join(cacheDirectory, "model_fp16.mlmodelc");
+  const isReady = () => {
+    try {
+      if (IS_APPLE_SILICON) {
+        if (!fs.statSync(helperFile).isFile() || !fs.statSync(coreMLModelPath).isDirectory()) {
+          return false;
+        }
+        fs.accessSync(helperFile, fs.constants.X_OK);
+        return fs.readdirSync(coreMLModelPath).length > 0;
+      }
+      return fs.statSync(modelFile).isFile() && fs.statSync(modelFile).size > 0;
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+      throw error;
+    }
+  };
+
+  fs.mkdirSync(path.dirname(cacheDirectory), { recursive: true });
+  if (isReady()) return cacheDirectory;
+
+  const lockPath = `${cacheDirectory}.lock`;
+  const lockToken = `${process.pid}:${Date.now()}:${Math.random()}`;
+  while (true) {
+    try {
+      const lock = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(lock, lockToken);
+      } catch (error) {
+        fs.closeSync(lock);
+        fs.unlinkSync(lockPath);
+        throw error;
+      }
+      fs.closeSync(lock);
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (isReady()) return cacheDirectory;
+      try {
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > CACHE_LOCK_TIMEOUT) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch (statError) {
+        if (statError.code !== "ENOENT") throw statError;
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+
+  const lockHeartbeat = setInterval(() => {
+    const now = new Date();
+    try {
+      if (fs.readFileSync(lockPath, "utf8") !== lockToken) return;
+      fs.utimesSync(lockPath, now, now);
+    } catch (error) {
+      console.warn("Could not refresh BirdNET+ download lock:", error.message);
+    }
+  }, 30_000);
+  lockHeartbeat.unref();
+  let stagingDirectory;
+  try {
+    stagingDirectory = fs.mkdtempSync(path.join(path.dirname(cacheDirectory), ".birdnet-plus-"));
+    if (isReady()) return cacheDirectory;
+    const assetName = IS_APPLE_SILICON ? COREML_ARCHIVE_FILENAME : ONNX_FILENAME;
+    const assetUrl = `https://github.com/Mattk70/Chirpity-Electron/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(assetName)}`;
+    const downloadPath = path.join(stagingDirectory, assetName);
+    const response = await getReleaseResponse(assetUrl);
+    let downloadedBytes = 0;
+    const countBytes = new Transform({
+      transform(chunk, _encoding, callback) {
+        downloadedBytes += chunk.length;
+        callback(null, chunk);
+      },
+    });
+    await pipeline(
+      response,
+      countBytes,
+      fs.createWriteStream(downloadPath, { flags: "wx" })
+    );
+    const expectedBytes = Number(response.headers["content-length"]);
+    if (expectedBytes > 0 && downloadedBytes !== expectedBytes) {
+      throw new Error(`BirdNET+ download was incomplete (${downloadedBytes} of ${expectedBytes} bytes)`);
+    }
+
+    if (IS_APPLE_SILICON) {
+      const extractedDirectory = path.join(stagingDirectory, "extracted");
+      fs.mkdirSync(extractedDirectory);
+      const { stdout: archiveEntries } = await execFileAsync(
+        "tar",
+        ["-tzf", downloadPath],
+        { maxBuffer: 10 * 1024 * 1024 }
+      );
+      const entries = archiveEntries.split(/\r?\n/).filter(Boolean);
+      const safeEntries = entries.every(entry => {
+        const normalized = path.posix.normalize(entry.replace(/\/$/, ""));
+        return !path.posix.isAbsolute(entry) &&
+          (normalized === "coreml-runner" ||
+            normalized === "model_fp16.mlmodelc" ||
+            normalized.startsWith("model_fp16.mlmodelc/"));
+      });
+      const { stdout: archiveDetails } = await execFileAsync(
+        "tar",
+        ["-tvzf", downloadPath],
+        { maxBuffer: 10 * 1024 * 1024 }
+      );
+      const safeEntryTypes = archiveDetails.split(/\r?\n/).filter(Boolean)
+        .every(entry => entry[0] === "-" || entry[0] === "d");
+      if (!entries.length || !safeEntries || !safeEntryTypes) {
+        throw new Error("The BirdNET+ Core ML release archive contains unexpected files");
+      }
+      await execFileAsync("tar", ["-xzf", downloadPath, "-C", extractedDirectory]);
+      const extractedHelper = path.join(extractedDirectory, "coreml-runner");
+      const extractedModel = path.join(extractedDirectory, "model_fp16.mlmodelc");
+      if (!fs.statSync(extractedHelper).isFile() || !fs.statSync(extractedModel).isDirectory()) {
+        throw new Error("The BirdNET+ Core ML release archive has an invalid layout");
+      }
+      fs.accessSync(extractedHelper, fs.constants.X_OK);
+      if (fs.readdirSync(extractedModel).length === 0) {
+        throw new Error("The BirdNET+ Core ML release archive contains an empty model");
+      }
+    } else if (fs.statSync(downloadPath).size === 0) {
+      throw new Error("The BirdNET+ ONNX release asset is empty");
+    }
+
+    fs.rmSync(cacheDirectory, { recursive: true, force: true });
+    if (IS_APPLE_SILICON) {
+      fs.renameSync(path.join(stagingDirectory, "extracted"), cacheDirectory);
+    } else {
+      fs.mkdirSync(cacheDirectory, { recursive: true });
+      fs.renameSync(downloadPath, modelFile);
+    }
+    return cacheDirectory;
+  } finally {
+    clearInterval(lockHeartbeat);
+    if (stagingDirectory) fs.rmSync(stagingDirectory, { recursive: true, force: true });
+    try {
+      if (fs.readFileSync(lockPath, "utf8") === lockToken) fs.unlinkSync(lockPath);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+}
+
+/**
+ * Create the BirdNET inference session for the selected runtime and batch size.
+ *
+ * @param {string} model - Model identifier.
  * @param {string} backend - `webgpu` to prefer WebGPU, or another value to use CPU only.
  * @param {number} batchSize - Fixed batch dimension supplied to ONNX Runtime.
+ * @param {string} modelCachePath - App model-cache directory under the user's data directory.
+ * @param {string} appVersion - Version of the app, used to pin the release asset.
  * @returns {Promise<void>} Resolves when the session is ready.
  */
-async function loadModel(model, backend, batchSize) {
-  const modelFile = model === 'birdnet+' 
-    ? 'BirdNET+_V3.0_Global_12K_FP16_conv1d_powfix'
-    : 'birdnet_gem_webgpu_fast';
-  modelPath = path.resolve(__dirname, `../../BirdNET3/${modelFile}.onnx`);
-  modelPath = modelPath.replace('app.asar', 'app.asar.unpacked');
+async function loadModel(model, backend, batchSize, modelCachePath, appVersion) {
+  if (model === "birdnet+") {
+    const modelDirectory = await ensureModelFiles(modelCachePath, appVersion);
+    if (IS_APPLE_SILICON) {
+      const coreMLModelDirectory = path.join(modelDirectory, "model_fp16.mlmodelc");
+      const helperPath = path.join(modelDirectory, "coreml-runner");
+      runner = new CoreMLRunner(helperPath, coreMLModelDirectory);
+      cancelled = false;
+      return;
+    }
+    modelPath = path.join(modelDirectory, ONNX_FILENAME);
+  } else {
+    modelPath = path.resolve(__dirname, "../../BirdNET3/birdnet_gem_webgpu_fast.onnx")
+      .replace("app.asar", "app.asar.unpacked");
+  }
+
   const gpu = backend === 'webgpu';
   const providers = gpu ? ['webgpu'] : ['cpu'];
   const freeDimensionOverrides = { 'batch': batchSize };
-  const   preferdedOutputLocation = {
+  const preferredOutputLocation = {
     'predictions': 'cpu',
     'embeddings_out': 'cpu',
   }
@@ -104,27 +323,27 @@ onmessage = async (e) => {
           try { await session.release() } catch (e) { console.error(e) }
           session = null;
         }
+        runner?.close();
+        runner = null;
         postMessage({message: 'terminated'})
         self.close()
         break;
       }
       case "change-window-size": {
         chunkLength = data.windowSize * sampleRate;
-        ensureBuffers(true);
         break;
       }
       case "load": {
-        if (!session) {
+        if (!session && !runner) {
           backend = data.backend;
-          batchSize = data.batchSize;
+          const model = data.model;
+          batchSize = IS_APPLE_SILICON && model === "birdnet+"
+            ? 16
+            : data.batchSize;
           chunkLength = data.windowSize * sampleRate;
           ensureBuffers(true);
-          const model = data.model;
           numClasses = model === 'birdnet+' ? 11725 : 11560;
-          // await loadModel(model, backend, batchSize);
-          // if (backend === 'webgpu') {
-          //   await session.run({ input: inputTensor }); // capture pass
-          // }
+          await loadModel(model, backend, batchSize, data.modelCachePath, data.version);
           DEBUG && console.log(
               `Using backend: ${backend}`,`Model received load instruction. Using batch size ${batchSize}`
             );
@@ -178,8 +397,12 @@ onmessage = async (e) => {
         break;
     }
   } catch (error) {
-    // If worker was respawned
-    console.log(error);
+    if (modelRequest === "load") {
+      console.error("BirdNET model failed to load:", error);
+      postMessage({ message: "model-error", error: { message: error.message }, worker });
+    } else {
+      console.error(error);
+    }
   }
 };
 
@@ -188,15 +411,15 @@ onmessage = async (e) => {
  * Pack audio chunks into a fixed-width ONNX tensor, truncating or zero-padding each chunk.
  *
  * @param {Float32Array[]} audioArray - Audio chunks to place in the batch.
- * @returns {ort.Tensor} A tensor shaped as batch size by the active chunk length.
+ * @returns {Float32Array} Audio data shaped as batch size by the model's sample count.
  */
 const createAudioTensorBatch = (audioArray) => {
   ensureBuffers();
   inputData.fill(0); // clear stale samples/padding from previous batch
   for (let i = 0; i < audioArray.length; i++) {
     const audio = audioArray[i];
-    const len = Math.min(audio.length, chunkLength);
-    inputData.set(audio.subarray(0, len), i * chunkLength);
+    const len = Math.min(audio.length, MODEL_SAMPLE_COUNT);
+    inputData.set(audio.subarray(0, len), i * MODEL_SAMPLE_COUNT);
   }
   // audioArray.length < batchSize just leaves trailing rows zeroed — fine,
   // shape stays [batchSize, chunkLength] every time.
@@ -224,7 +447,7 @@ function predictChunk(audioBuffer, startSamples, selection, queryMode) {
  *
  * The `keys` array is converted in place from sample offsets to seconds.
  *
- * @param {ort.Tensor} audio - Batched audio tensor.
+ * @param {Float32Array} audio - Batched audio samples.
  * @param {number[]} keys - Sample offsets corresponding to the batch rows.
  * @returns {Promise<Array>} A tuple of timestamps, class-index arrays, probability arrays, and float16 embeddings.
  */
@@ -233,7 +456,19 @@ async function predictBatch(audio, keys, selection, queryMode) {
     const batchedEmbeds  = Array.from({ length });
     const batchedIndices  = Array.from({ length });
     const batchedProbs  = Array.from({ length });
-    const prediction = await runner.predict(audio, 16, 96000); // batch=16, samples=96000
+    let prediction;
+    if (runner) {
+      prediction = await runner.predict(audio, batchSize, MODEL_SAMPLE_COUNT);
+    } else {
+      const outputs = await session.run({
+        input: new ort.Tensor("float32", audio, [batchSize, MODEL_SAMPLE_COUNT]),
+      });
+      prediction = {
+        batch: batchSize,
+        embeddings: outputs.embeddings_out.data,
+        predictions: outputs.predictions.data,
+      };
+    }
     const {batch, embeddings: flatEmbeds, predictions: flatID} = prediction;
     const dim = flatEmbeds.length / batch;
 

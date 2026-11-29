@@ -44,6 +44,7 @@ const dbMutex = new Mutex();
 const DATASET = false;
 let DEBUG;
 let SEEN_MODEL_READY = false;
+let READY_MODEL_WORKERS = new Set();
 let METADATA = {};
 let index = 0, predictionStart;
 let sampleRate; // Should really make this a property of the model
@@ -1270,6 +1271,7 @@ async function onLaunch({
   windowSize = 3
 }) {
   SEEN_MODEL_READY = false;
+  READY_MODEL_WORKERS = new Set();
   LIST_CACHE = {};
   const sampleRates = {
     chirpity: 24_000,
@@ -3354,6 +3356,7 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
       version: STATE.VERSION,
       model,
       modelPath: STATE.modelPath,
+      modelCachePath: model === "birdnet+" ? p.join(appPath, "models") : undefined,
       batchSize,
       threads,
       backend,
@@ -4342,16 +4345,19 @@ async function parseMessage(e) {
 
     case "model-ready": {
       if (!SEEN_MODEL_READY) {
-        SEEN_MODEL_READY = true;
-        sampleRate = response.sampleRate;
-        const backend = response.backend;
+        READY_MODEL_WORKERS.add(response.worker);
+        if (READY_MODEL_WORKERS.size >= predictWorkers.length) {
+          SEEN_MODEL_READY = true;
+          sampleRate = response.sampleRate;
+          const backend = response.backend;
 
-        DEBUG && console.log(backend);
+          DEBUG && console.log(backend);
 
-        UI.postMessage({
-          event: "model-ready",
-          message: "Give It To Me Baby. Uh-Huh Uh-Huh",
-        });
+          UI.postMessage({
+            event: "model-ready",
+            message: "Give It To Me Baby. Uh-Huh Uh-Huh",
+          });
+        }
       }
       break;
     }
