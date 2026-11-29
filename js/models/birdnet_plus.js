@@ -1,4 +1,4 @@
- let ort;
+let ort;
 
 try {
   ort = require("onnxruntime-node");
