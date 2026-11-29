@@ -136,8 +136,8 @@ jobs:
 
       - name: Verify model files exist
         run: |
-          if [ ! -f "./BirdNET3/BirdNET+_Geomodel_V3.0.3_Global_12K_FP16.onnx" ]; then
-            echo "❌ ONNX model file not found - BirdNET+_Geomodel_V3.0.3_Global_12K_FP16.onnx"
+          if [ ! -f "./BirdNET3/BirdNET+_Geomodel_V3.0.5_Global_14K_FP16.onnx" ]; then
+            echo "❌ ONNX model file not found - BirdNET+_Geomodel_V3.0.5_Global_14K_FP16.onnx"
             exit 1
           fi
           
