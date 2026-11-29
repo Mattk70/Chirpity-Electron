@@ -111,6 +111,7 @@
     "training-custom-models": ["Training Custom Models"],
     "database-file-management": ["Manage Archive Files"],
     "update-progress-text": ["Downloading update:"],
+    "model-download-progress-text": ["Downloading ${model} on first use"],
 
     "record-add": ["Add"],
     "record-dismiss": ["Dismiss"],

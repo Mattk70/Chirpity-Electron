@@ -109,6 +109,7 @@
     "training-custom-models": ["Entraînement de modèles personnalisés"],
     "database-file-management": ["Gérer les fichiers d’archive"],
     "update-progress-text": ["Téléchargement de la mise à jour :"],
+    "model-download-progress-text": ["Téléchargement de ${model} lors de la première utilisation"],
     "record-add": ["Ajouter"],
     "record-dismiss": ["Ignorer"],
     "help-modal-close": ["Fermer"],

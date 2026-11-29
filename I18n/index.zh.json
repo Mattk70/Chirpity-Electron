@@ -108,6 +108,7 @@
   "training-custom-models": ["训练自定义模型"],
   "database-file-management":["管理归档文件"],
   "update-progress-text": ["正在下载更新："],
+  "model-download-progress-text": ["首次使用时正在下载 ${model}"],
   "record-add": ["添加"],
   "record-dismiss": ["取消"],
   "help-modal-close": ["关闭"],

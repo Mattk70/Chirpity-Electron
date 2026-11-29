@@ -93,7 +93,7 @@ function ensureBuffers(force) {
  * @param {string} appVersion - Version of the app, used to pin the release asset.
  * @returns {Promise<string>} Path to the cached model directory.
  */
-async function ensureModelFiles(modelCachePath, appVersion) {
+async function ensureModelFiles(modelCachePath, appVersion, onDownloadProgress = () => {}) {
   if (!modelCachePath) {
     throw new Error("BirdNET+ model cache path was not provided");
   }
@@ -163,7 +163,6 @@ async function ensureModelFiles(modelCachePath, appVersion) {
       console.warn("Could not refresh BirdNET+ download lock:", error.message);
     }
   }, 30_000);
-  lockHeartbeat.unref();
   let stagingDirectory;
   try {
     stagingDirectory = fs.mkdtempSync(path.join(path.dirname(cacheDirectory), ".birdnet-plus-"));
@@ -171,11 +170,23 @@ async function ensureModelFiles(modelCachePath, appVersion) {
     const assetName = IS_APPLE_SILICON ? COREML_ARCHIVE_FILENAME : ONNX_FILENAME;
     const assetUrl = `https://github.com/Mattk70/Chirpity-Electron/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(assetName)}`;
     const downloadPath = path.join(stagingDirectory, assetName);
-    const response = await getReleaseResponse(assetUrl);
     let downloadedBytes = 0;
+    let lastProgress = -1;
+    const reportProgress = percent => {
+      if (percent === lastProgress) return;
+      lastProgress = percent;
+      onDownloadProgress(percent);
+    };
+    reportProgress(0);
+    const response = await getReleaseResponse(assetUrl);
+    const expectedBytes = Number(response.headers["content-length"]);
     const countBytes = new Transform({
       transform(chunk, _encoding, callback) {
         downloadedBytes += chunk.length;
+        const percent = expectedBytes > 0
+          ? Math.min(99, Math.floor(downloadedBytes / expectedBytes * 100))
+          : 0;
+        reportProgress(percent);
         callback(null, chunk);
       },
     });
@@ -184,10 +195,10 @@ async function ensureModelFiles(modelCachePath, appVersion) {
       countBytes,
       fs.createWriteStream(downloadPath, { flags: "wx" })
     );
-    const expectedBytes = Number(response.headers["content-length"]);
     if (expectedBytes > 0 && downloadedBytes !== expectedBytes) {
       throw new Error(`BirdNET+ download was incomplete (${downloadedBytes} of ${expectedBytes} bytes)`);
     }
+    reportProgress(100);
 
     if (IS_APPLE_SILICON) {
       const extractedDirectory = path.join(stagingDirectory, "extracted");
@@ -258,9 +269,13 @@ async function ensureModelFiles(modelCachePath, appVersion) {
  * @param {string} appVersion - Version of the app, used to pin the release asset.
  * @returns {Promise<void>} Resolves when the session is ready.
  */
-async function loadModel(model, backend, batchSize, modelCachePath, appVersion) {
+async function loadModel(model, backend, batchSize, modelCachePath, appVersion, onDownloadProgress) {
   if (model === "birdnet+") {
-    const modelDirectory = await ensureModelFiles(modelCachePath, appVersion);
+    const modelDirectory = await ensureModelFiles(
+      modelCachePath,
+      appVersion,
+      onDownloadProgress
+    );
     if (IS_APPLE_SILICON) {
       const coreMLModelDirectory = path.join(modelDirectory, "model_fp16.mlmodelc");
       const helperPath = path.join(modelDirectory, "coreml-runner");
@@ -343,7 +358,19 @@ onmessage = async (e) => {
           chunkLength = data.windowSize * sampleRate;
           ensureBuffers(true);
           numClasses = model === 'birdnet+' ? 11725 : 11560;
-          await loadModel(model, backend, batchSize, data.modelCachePath, data.version);
+          await loadModel(
+            model,
+            backend,
+            batchSize,
+            data.modelCachePath,
+            data.version,
+            percent => postMessage({
+              message: "model-download-progress",
+              percent,
+              model: model === "birdnet+" ? "BirdNET+" : model,
+              worker,
+            })
+          );
           DEBUG && console.log(
               `Using backend: ${backend}`,`Model received load instruction. Using batch size ${batchSize}`
             );

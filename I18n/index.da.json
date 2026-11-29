@@ -108,6 +108,7 @@
       "training-custom-models": ["Træning af brugerdefinerede modeller"],
       "database-file-management": ["Administrer arkivfiler"],
       "update-progress-text": ["Henter opdatering:"],
+      "model-download-progress-text": ["Downloader ${model} ved første brug"],
       "record-add": ["Tilføj"],
       "record-dismiss": ["Afvis"],
       "help-modal-close": ["Luk"],

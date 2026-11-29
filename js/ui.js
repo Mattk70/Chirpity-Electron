@@ -2514,7 +2514,7 @@ window.onload = async () => {
     }
   }
   if (!isMember){
-    config.selectedModel.test(/^birdnet.+$/) && (config.selectedModel = 'birdnet');
+    /^birdnet.+$/.test(config.selectedModel) && (config.selectedModel = 'birdnet');
     config.customColormap.autoGain = false;
     config.customColormap.scale = 'linear';
     config.customColormap.preEmphasis = 0;
@@ -2831,7 +2831,13 @@ const setUpWorkerMessaging = () => {
           break;
         }
         case "footer-progress": {
-          displayProgress(args.progress, args.text);
+          const translatedTemplate = args.translationKey &&
+            STATE.i18n?.[args.translationKey]?.[0];
+          const text = utils.interpolate(
+            translatedTemplate || args.text,
+            args.variables || {}
+          );
+          displayProgress(args.progress, text);
           break;
         }
         case "current-file-week": {

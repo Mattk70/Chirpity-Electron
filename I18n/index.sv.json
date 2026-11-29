@@ -109,6 +109,7 @@
     "training-custom-models": ["Träning av anpassade modeller"],
     "database-file-management": ["Hantera arkivfiler"],
     "update-progress-text": ["Laddar ner uppdatering:"],
+    "model-download-progress-text": ["Laddar ner ${model} vid första användningen"],
     "record-add": ["Lägg till"],
     "record-dismiss": ["Avvisa"],
     "help-modal-close": ["Stäng"],

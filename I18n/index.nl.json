@@ -109,6 +109,7 @@
     "training-custom-models": ["Trainen van aangepaste modellen"],
     "database-file-management": ["Archiefbestanden beheren"],
     "update-progress-text": ["Downloaden van update:"],
+    "model-download-progress-text": ["${model} wordt gedownload bij het eerste gebruik"],
     "record-add": ["Toevoegen"],
     "record-dismiss": ["Afwijzen"],
     "help-modal-close": ["Sluiten"],

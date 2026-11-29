@@ -4343,6 +4343,15 @@ async function parseMessage(e) {
 
   switch (response.message) {
 
+    case "model-download-progress": {
+      sendProgress(
+        "Downloading ${model} on first use",
+        response.percent,
+        "model-download-progress-text",
+        { model: response.model }
+      );
+      break;
+    }
     case "model-ready": {
       if (!SEEN_MODEL_READY) {
         READY_MODEL_WORKERS.add(response.worker);
@@ -4362,6 +4371,7 @@ async function parseMessage(e) {
       break;
     }
     case "onnxruntime-load-failure": {
+      sendProgress("", 100);
       const {cause, model} = response;
       generateAlert({message: 'noDLL', type: 'error', variables: {cause: cause || '', model}});
       console.warn(`${model} load failure: `, cause);
@@ -4369,6 +4379,7 @@ async function parseMessage(e) {
       break;
     }
     case "model-error": {
+      sendProgress("", 100);
       if (!SEEN_MODEL_READY) {
         SEEN_MODEL_READY = true;
         const error = response.error || new Error("Unknown error");
@@ -6873,12 +6884,13 @@ async function convertFile(
  * @param {*} text 
  * @param {*} progress 
  */
-function sendProgress(text, progress){
-      UI.postMessage({
-      event: "footer-progress",
-      progress: { percent: progress },
-      text,
-    });
+function sendProgress(text, progress, translationKey, variables){
+  UI.postMessage({
+    event: "footer-progress",
+    progress: { percent: progress },
+    text,
+    ...(translationKey ? { translationKey, variables } : {}),
+  });
 }
 
 async function onDeleteModel(model){
