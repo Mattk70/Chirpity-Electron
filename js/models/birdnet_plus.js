@@ -121,7 +121,7 @@ async function ensureModelFiles(modelCachePath, appVersion) {
       throw error;
     }
   };
-
+ 
   fs.mkdirSync(path.dirname(cacheDirectory), { recursive: true });
   if (isReady()) return cacheDirectory;
 
