@@ -448,7 +448,7 @@ async function loadModel(
   const freeDimensionOverrides = { 'batch': batchSize };
   const preferredOutputLocation = {
     'predictions': 'cpu',
-    'embeddings_out': 'cpu',
+    [embeddingsName]: 'cpu',
   }
   const threadOptions = { intraOpNumThreads:2, interOpNumThreads: 1 };
   const sessionOptions = { 
