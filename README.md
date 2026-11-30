@@ -49,12 +49,12 @@ npm start
 
 ## BirdNET+ release assets
 
-BirdNET+ model files are downloaded on first use and cached in the user's application data directory. Each app release must include its matching model asset:
+BirdNET+ model files and labels are downloaded on first use from the latest stable release in [Mattk70/Chirpity-models](https://github.com/Mattk70/Chirpity-models/releases) and cached by model release tag in the user's application data directory:
 
-- All platforms except Apple Silicon: `BirdNET+_V3.0_Global_12K_FP16_conv1d_powfix.onnx`
-- Apple Silicon: `birdnet-plus-coreml-macos-arm64.tar.gz`, containing `coreml-runner` and `model_fp16.mlmodelc/` at the archive root
+- All platforms except Apple Silicon: `birdnet-plus-onnx.tar.gz`, containing `BirdNET+_V3.0_Global_12K_FP16_conv1d_powfix.onnx` and `BirdNET+_V3.0_Global_12K_Labels.csv` at the archive root
+- Apple Silicon: `birdnet-plus-coreml-macos-arm64.tar.gz`, containing `coreml-runner`, `model_fp16.mlmodelc/`, and `BirdNET+_V3.0_Global_12K_Labels.csv` at the archive root
 
-Attach these assets to the versioned GitHub release tagged `v<app version>` (for example, `v6.4.0`). The BirdNET+ ONNX files are excluded from app installers.
+Each model release must include the platform archive with the corresponding filename and contents listed above. Publish a new stable release tag to trigger model updates; versions are independent of app versions, and prereleases are not selected automatically. Releases must preserve the input/output and class-index contract expected by the app. If GitHub cannot be reached, an already cached release remains usable. The BirdNET+ ONNX files and labels CSV are excluded from app installers; the label CSV is read from the downloaded cache after the model is retrieved.
 
 ## Development setup
 

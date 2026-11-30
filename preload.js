@@ -46,6 +46,7 @@ ipcRenderer.on("error", (event, errorMessage) => {
 
 // capture intel mac
 const isIntelMac = process.platform === 'darwin' && process.arch === 'x64';
+const isAppleSilicon = process.platform === 'darwin' && process.arch === 'arm64';
 
 contextBridge.exposeInMainWorld("electron", {
   showFilePath: (file) => webUtils.getPathForFile(file),
@@ -69,6 +70,7 @@ contextBridge.exposeInMainWorld("electron", {
   trialPeriod: () => ipcRenderer.invoke("trialPeriod"),
   isMac: () => ipcRenderer.invoke("isMac"),
   isIntelMac: () => isIntelMac,
+  isAppleSilicon,
   exitApplication: () => ipcRenderer.invoke("exitApplication"),
   powerSaveBlocker: (onOff) => ipcRenderer.send("powerSaveControl", onOff),
   debugMode: (onOff) => ipcRenderer.send("debug-mode", onOff),

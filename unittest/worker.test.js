@@ -870,6 +870,58 @@ test('has initial imports at the top of file', () => {
     'Should have initial imports near the top of the file');
 });
 
+test('downloads BirdNET+ assets before adding its species to the database', () => {
+  const launchStart = workerContent.indexOf('async function onLaunch');
+  const launchEnd = workerContent.indexOf('function checkNewModel', launchStart);
+  const launchSource = workerContent.slice(launchStart, launchEnd);
+  const spawnIndex = launchSource.indexOf('spawnPredictWorkers(model, batchSize, threads)');
+  const assetsReadyIndex = launchSource.indexOf('modelPath = await modelAssetsReady');
+  const databaseIndex = launchSource.indexOf('loadDB(modelPath)');
+
+  assert.ok(launchStart >= 0 && launchEnd > launchStart, 'onLaunch should be defined');
+  assert.ok(spawnIndex >= 0, 'BirdNET+ prediction worker should start the asset download');
+  assert.ok(assetsReadyIndex > spawnIndex, 'onLaunch should wait for downloaded assets');
+  assert.ok(databaseIndex > assetsReadyIndex, 'database species setup should follow the download');
+});
+
+test('passes the downloaded BirdNET+ labels path to species setup', () => {
+  assert.ok(
+    /p\.join\(modelPath,\s*"BirdNET\+_V3\.0_Global_12K_Labels\.csv"\)/.test(workerContent),
+    'Database species setup should use the downloaded BirdNET+ labels'
+  );
+});
+
+test('loads BirdNET+ geomodel list labels lazily from the downloaded cache', () => {
+  const geomodelPath = path.join(process.cwd(), 'js', 'models', 'geomodel.js');
+  const geomodelContent = fs.readFileSync(geomodelPath, 'utf-8');
+  assert.ok(
+    /path\.join\(modelPath,\s*"BirdNET\+_V3\.0_Global_12K_Labels\.csv"\)/.test(geomodelContent),
+    'Geomodel should resolve BirdNET+ labels from the downloaded model directory'
+  );
+  assert.ok(
+    !/const BIRDNETPLUS_LABELS\s*=\s*getLabels/.test(geomodelContent),
+    'Geomodel should not load BirdNET+ labels during worker startup'
+  );
+});
+
+test('resolves BirdNET+ updates from the independent latest model release', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8');
+  assert.ok(
+    modelContent.includes('const MODEL_REPOSITORY = "Mattk70/Chirpity-models";') &&
+      modelContent.includes('https://api.github.com/repos/${MODEL_REPOSITORY}/releases/latest'),
+    'BirdNET+ should query the dedicated model repository latest release'
+  );
+  assert.ok(
+    /path\.join\(modelRoot,\s*release\.tag\)/.test(modelContent),
+    'Each model release should have a distinct cache directory'
+  );
+  assert.ok(
+    /latest\.json/.test(modelContent) && /using cached release/.test(modelContent),
+    'Previously cached model files should remain usable when GitHub is unavailable'
+  );
+});
+
 async function printSummary() {
   await Promise.allSettled(pendingTests);
 

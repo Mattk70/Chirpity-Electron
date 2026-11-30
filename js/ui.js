@@ -455,6 +455,15 @@ chartContainer.addEventListener("mousedown", (e) => {
 
 // Set default Options
 let config;
+const isCoreMLBirdNETPlus = (model) =>
+  model === "birdnet+" && window.electron.isAppleSilicon;
+const enforceCoreMLSettings = (model) => {
+  if (!isCoreMLBirdNETPlus(model)) return;
+  config.models[model].backend = "webgpu";
+  config.models[model].webgpu.batchSize = 16;
+  config.models[model].windowSize = 3;
+  config.webgpu.batchSize = 16;
+};
 
 /** Collect DIAGNOSTICS Information
 DIAGNOSTICS keys:
@@ -2400,7 +2409,7 @@ const defaultConfig = {
   fileStartMtime: false,
   keyAssignment: {},
 };
-let dirname, appPath, tempPath, systemLocale, isMac;
+let dirname, appPath, tempPath, systemLocale, isMac, birdnetPlusLabelsPath;
 
 /**
  * Initialize application configuration, model workers, localization, and UI state after the window loads.
@@ -2523,6 +2532,10 @@ window.onload = async () => {
     config.customColormap.noverlap = 0.5;
   }
   const selectedModel = config.selectedModel;
+  if (isTestEnv && !isCoreMLBirdNETPlus(selectedModel)) {
+    config.models[selectedModel].backend = "tensorflow";
+  }
+  enforceCoreMLSettings(selectedModel);
 
   // Set Local classes to include for BirdNET3
   detect.classes.forEach(cls => {
@@ -2560,9 +2573,6 @@ window.onload = async () => {
     VERSION
   });
   t0_warmup = Date.now();
-  if (isTestEnv) {
-    config.models[selectedModel].backend = "tensorflow";
-  }
   const modelOptions = config.models[selectedModel];
   const backend = modelOptions.backend;
   config.models[selectedModel].tensorflow.threads ??= DIAGNOSTICS['Physical Cores'] || 2;
@@ -2967,6 +2977,10 @@ const setUpWorkerMessaging = () => {
           readLabels({labelFile});
           break;
         }
+        case "model-assets-path": {
+          birdnetPlusLabelsPath = args.model === "birdnet+" ? args.path : null;
+          break;
+        }
         case "location-list": {
           LOCATIONS = args.data;
           locationID = args.currentLocation || locationID;
@@ -3035,8 +3049,9 @@ const setUpWorkerMessaging = () => {
         }
         case "no-onnx-gpu": {
           config.models.birdnet3.backend = 'tensorflow';
-          config.models['birdnet+'].backend = 'tensorflow';
-          if (includes(['birdnet3', 'birdnet+'], config.selectedModel)) {
+          const coreMLModel = isCoreMLBirdNETPlus(config.selectedModel);
+          if (!coreMLModel) config.models['birdnet+'].backend = 'tensorflow';
+          if (includes(['birdnet3', 'birdnet+'], config.selectedModel) && !coreMLModel) {
             document.getElementById('tensorflow').click();
           }
           updatePrefs('config.json', config)
@@ -3055,13 +3070,14 @@ const setUpWorkerMessaging = () => {
         case "tfjs-node": {
           // Have we gone from a no-node setting to a node one?
           const changedEnv = config.hasNode !== args.hasNode;
-          if ((changedEnv || !STATE.isMember) && args.hasNode) {
+          const coreMLModel = isCoreMLBirdNETPlus(config.selectedModel);
+          if (!coreMLModel && (changedEnv || !STATE.isMember) && args.hasNode) {
             // If not using tensorflow, switch to the tensorflow backend because this faster under Node
             config.models[config.selectedModel].backend !== "tensorflow" &&
               handleBackendChange("tensorflow");
           }
           config.hasNode = args.hasNode;
-          if (!config.hasNode && config.models[config.selectedModel].backend !== "webgpu") {
+          if (!coreMLModel && !config.hasNode && config.models[config.selectedModel].backend !== "webgpu") {
             // No node? Not using webgpu? Force webgpu
             handleBackendChange("webgpu");
             console.warn("tfjs-node could not be loaded, CPU is:", DIAGNOSTICS["CPU"]);
@@ -3143,17 +3159,19 @@ function removeOpenFile(file) {
 }
 
 /**
- * Return the bundled multilingual BirdNET3 label CSV.
+ * Return the multilingual label CSV for the selected BirdNET model.
  *
  * @param {string} locale - Reserved for callers selecting a locale; the CSV contains all locales.
- * @returns {string} Path to the bundled label CSV.
+ * @returns {string} Path to the label CSV.
  */
 
 const getLabelFile = () => {
-    const filename = config.selectedModel === "birdnet3" 
-      ? "BirdNET3_geomodel_labels.csv" 
-      : "BirdNET+_V3.0_Global_12K_Labels.csv";
-    return p.join(dirname, `BirdNET3/${filename}`);
+    return config.selectedModel === "birdnet+"
+      ? p.join(
+          birdnetPlusLabelsPath,
+          "BirdNET+_V3.0_Global_12K_Labels.csv"
+        )
+      : p.join(dirname, "BirdNET3", "BirdNET3_geomodel_labels.csv");
 }
 /**
  * Display regions for detections that fall within the current spectrogram window.
@@ -3818,12 +3836,15 @@ const loadModel = () => {
   modelReady = false;
   t0_warmup = Date.now();
   const {selectedModel, warmup} = config;
-  const backend = isTestEnv ? 'tensorflow' : config.models[selectedModel].backend;
+  enforceCoreMLSettings(selectedModel);
+  const backend = isTestEnv && !isCoreMLBirdNETPlus(selectedModel)
+    ? 'tensorflow'
+    : config.models[selectedModel].backend;
   const modelPath = config.models[selectedModel].modelPath;
   worker.postMessage({
     action: "load-model",
     model: selectedModel,
-    batchSize: config[backend].batchSize,
+    batchSize: isCoreMLBirdNETPlus(selectedModel) ? 16 : config[backend].batchSize,
     warmup,
     threads: config[backend].threads,
     backend,
@@ -3861,7 +3882,10 @@ const handleModelChange = async (model, reload = true) => {
  */
 const handleBackendChange = (backend) => {
   backend = backend instanceof Event ? backend.target.value : backend;
-  config.models[config.selectedModel].backend = backend;
+  const model = config.selectedModel;
+  enforceCoreMLSettings(model);
+  if (isCoreMLBirdNETPlus(model)) backend = "webgpu";
+  config.models[model].backend = backend;
   const backendEL = document.getElementById(backend);
   backendEL.checked = true;
   if (backend === "webgpu") {
@@ -3874,8 +3898,11 @@ const handleBackendChange = (backend) => {
     }
   }
   // Update threads and batch Size in UI
-  config.models[config.selectedModel][backend].threads ??= DIAGNOSTICS['Physical Cores'] || 2;
-  const {threads, batchSize} = config.models[config.selectedModel][backend];
+  config.models[model][backend].threads ??= DIAGNOSTICS['Physical Cores'] || 2;
+  const modelSettings = config.models[model][backend];
+  const batchSize = isCoreMLBirdNETPlus(model) ? 16 : modelSettings.batchSize;
+  modelSettings.batchSize = batchSize;
+  const {threads} = modelSettings;
   config[backend] = { ...config[backend], threads, batchSize };
   DOM.threadSlider.value = threads;
   DOM.numberOfThreads.textContent = threads;
@@ -5478,6 +5505,9 @@ const updateThreadsSlider = () => {
  * Update model-specific settings visibility and availability for the active platform and backend.
  */
 const modelSettingsDisplay = () => {
+  const model = config.selectedModel;
+  const coreMLModel = isCoreMLBirdNETPlus(model);
+  enforceCoreMLSettings(model);
   // Sets system options according to model or machine capabilities
   // cf. setListUIState
   const chirpityOnly = document.querySelectorAll(
@@ -5516,7 +5546,6 @@ const modelSettingsDisplay = () => {
     });
   }
   // Hide threads slider for Onnx models
-  const model = config.selectedModel;
   const backend = config.models[model].backend;
   const onnxGPU = ['birdnet3', 'birdnet+', 'perch v2'].includes(model) && backend === 'webgpu';
   notOnnx.forEach((element) => element.classList.toggle("d-none", onnxGPU));
@@ -5525,11 +5554,20 @@ const modelSettingsDisplay = () => {
   isMac && noMac.forEach((element) => element.classList.add("d-none"));
   const nodeOnly = document.querySelectorAll(".node-only");
   nodeOnly.forEach((element) => element.classList.toggle("d-none", !config.hasNode));
+  document.querySelectorAll(".coreml-backend-settings").forEach((element) => {
+    element.classList.toggle("d-none", coreMLModel || !config.hasNode);
+  });
+  document.querySelectorAll(".coreml-batch-size-settings").forEach((element) => {
+    element.classList.toggle("d-none", coreMLModel);
+  });
   // Hide train unless BirdNET (and a member)
   const blockTrain = config.selectedModel !== 'birdnet' || ! STATE.isMember;
   DOM.trainNav.classList.toggle('disabled', blockTrain);
   updateThreadsSlider();
-  DOM.windowSize.classList.toggle('d-none', !['birdnet3', 'birdnet+'].includes(config.selectedModel));
+  DOM.windowSize.classList.toggle(
+    'd-none',
+    coreMLModel || !['birdnet3', 'birdnet+'].includes(model)
+  );
   setClassesUIState();
 };
 
@@ -6100,6 +6138,11 @@ document.addEventListener("input", (e) =>{
       break;
     }
     case "window-size-slider": {
+      if (isCoreMLBirdNETPlus(config.selectedModel)) {
+        DOM.windowSizeSlider.value = 3;
+        DOM.windowSizeValue.textContent = "3";
+        break;
+      }
       DOM.windowSizeValue.textContent = DOM.windowSizeSlider.value;
       break;
     }    
@@ -7440,6 +7483,11 @@ document.addEventListener("change", async function (e) {
           break;
         }
         case "window-size-slider": {
+          if (isCoreMLBirdNETPlus(config.selectedModel)) {
+            DOM.windowSizeSlider.value = 3;
+            DOM.windowSizeValue.textContent = "3";
+            break;
+          }
           // change window size
           DOM.windowSizeValue.textContent = DOM.windowSizeSlider.value;
           const windowSize = DOM.windowSizeSlider.valueAsNumber;
@@ -7452,6 +7500,11 @@ document.addEventListener("change", async function (e) {
           break;
         }        
         case "batch-size": {
+          if (isCoreMLBirdNETPlus(config.selectedModel)) {
+            DOM.batchSizeSlider.value = 16;
+            DOM.batchSizeValue.textContent = "16";
+            break;
+          }
           DOM.batchSizeValue.textContent = DOM.batchSizeSlider.value;
           // get backend
           const backend = config.models[config.selectedModel].backend;

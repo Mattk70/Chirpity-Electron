@@ -43,11 +43,10 @@ let DEBUG = false;
  *
  * @returns {string[]} Labels formatted as `scientific_common_class`.
  */
-function getLabels(model) {
-  const filename = model === "birdnet3" 
-    ? "BirdNET3_geomodel_labels.csv" 
-    : "BirdNET+_V3.0_Global_12K_Labels.csv";
-  const labelFile = path.resolve(__dirname, "../../", "BirdNET3", filename);
+function getLabels(model, modelPath) {
+  const labelFile = model === "birdnet3"
+    ? path.resolve(__dirname, "../../", "BirdNET3", "BirdNET3_geomodel_labels.csv")
+    : path.join(modelPath, "BirdNET+_V3.0_Global_12K_Labels.csv");
   const fileContents = fs.readFileSync(labelFile, "utf8");
   return fileContents
     .trim()
@@ -61,7 +60,8 @@ function getLabels(model) {
 //GLOBALS
 let listModel;
 const BIRDNET3_LABELS = getLabels('birdnet3');
-const BIRDNETPLUS_LABELS = getLabels('birdnet+');
+let birdnetPlusLabelsPath;
+let birdnetPlusLabels;
 
 const NOT_BIRDS = [
   "Acris crepitans", // Northern Cricket Frog
@@ -271,7 +271,11 @@ onmessage = async (e) => {
         } else if (birdnet3) {
           listModel.labels = BIRDNET3_LABELS;
         } else if (birdnetPlus) {
-          listModel.labels = BIRDNETPLUS_LABELS;
+          if (birdnetPlusLabelsPath !== modelPath) {
+            birdnetPlusLabels = getLabels('birdnet+', modelPath);
+            birdnetPlusLabelsPath = modelPath;
+          }
+          listModel.labels = birdnetPlusLabels;
         } else {
           listModel.labels = labels;
         }

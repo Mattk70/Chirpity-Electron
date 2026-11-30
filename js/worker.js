@@ -43,8 +43,11 @@ const { pipeline } = require("stream/promises");
 const dbMutex = new Mutex();
 const DATASET = false;
 let DEBUG;
+const IS_APPLE_SILICON = process.platform === "darwin" && process.arch === "arm64";
 let SEEN_MODEL_READY = false;
 let READY_MODEL_WORKERS = new Set();
+let modelAssetsResolve;
+let modelAssetsReject;
 let METADATA = {};
 let index = 0, predictionStart;
 let sampleRate; // Should really make this a property of the model
@@ -301,9 +304,9 @@ function resolveDatabaseFile(path) {
 /**
  * Initialize or create the archive SQLite database, ensure schema and indices are current, and populate model-to-species ID mappings.
  *
- * Performs schema migrations and maintenance, aligns labels when a modelPath is provided, and notifies the UI about translation needs or existing records.
+ * Performs schema migrations and maintenance, aligns labels using modelPath, and notifies the UI about translation needs or existing records.
  *
- * @param {string} [modelPath] - Path to the active model folder; when provided, its `labels.txt` is used to align database labels.
+ * @param {string} [modelPath] - Active model folder; BirdNET+ uses its downloaded labels CSV, while custom models use `labels.txt`.
  * @returns {sqlite3.Database} The opened or newly created archive database instance.
  */
 async function loadDB(modelPath) {
@@ -348,7 +351,9 @@ async function loadDB(modelPath) {
     DEBUG && console.log("Opened and cleaned disk db " + file);
   }
   const labelsFile = 'labels.txt';
-  const labelsLocation = modelPath ? p.join(modelPath, labelsFile) : null;
+  const labelsLocation = model === "birdnet+"
+    ? p.join(modelPath, "BirdNET+_V3.0_Global_12K_Labels.csv")
+    : modelPath ? p.join(modelPath, labelsFile) : null;
   [modelID, needsTranslation] = await mergeDbIfNeeded({diskDB, model, appPath, dbMutex, labelsLocation });
   try {
     const user_version_row = await diskDB.getAsync(`SELECT version FROM schema_version`);
@@ -491,7 +496,9 @@ async function handleMessage(e) {
       break;
     } 
     case "change-batch-size": {
-      BATCH_SIZE = args.batchSize;
+      BATCH_SIZE = IS_APPLE_SILICON && STATE.model === "birdnet+"
+        ? 16
+        : args.batchSize;
       await onAbort({});
       await resetEstimates();
       break;
@@ -518,7 +525,9 @@ async function handleMessage(e) {
       break;
     }
     case "change-window-size": {
-      WINDOW_SIZE = args.windowSize;
+      WINDOW_SIZE = IS_APPLE_SILICON && STATE.model === "birdnet+"
+        ? 3
+        : args.windowSize;
       predictWorkers.forEach(worker => worker.postMessage({ message: "change-window-size", windowSize: WINDOW_SIZE }));
       resetEstimates();
       break;
@@ -1270,6 +1279,11 @@ async function onLaunch({
   modelPath,
   windowSize = 3
 }) {
+  if (IS_APPLE_SILICON && model === "birdnet+") {
+    backend = "webgpu";
+    batchSize = 16;
+    windowSize = 3;
+  }
   SEEN_MODEL_READY = false;
   READY_MODEL_WORKERS = new Set();
   LIST_CACHE = {};
@@ -1305,6 +1319,29 @@ async function onLaunch({
   BATCH_SIZE = batchSize;
 
   STATE.update({ model, modelPath });
+  let modelAssetsReady;
+  if (model === "birdnet+") {
+    modelAssetsReady = new Promise((resolve, reject) => {
+      modelAssetsResolve = resolve;
+      modelAssetsReject = reject;
+    });
+  }
+  const onnxGPU = (perch || ['birdnet3', 'birdnet+'].includes(model))
+    && STATE.detect.backend === 'webgpu';
+  threads = onnxGPU ? 1 : threads;
+  if (modelAssetsReady) {
+    spawnPredictWorkers(model, batchSize, threads);
+    modelPath = await modelAssetsReady;
+    if (!modelPath) {
+      throw new Error("BirdNET+ model download completed without a cache directory");
+    }
+    STATE.update({ modelPath });
+  }
+  UI.postMessage({
+    event: "model-assets-path",
+    model,
+    path: model === "birdnet+" ? modelPath : null,
+  });
   const result = await diskDB?.getAsync('SELECT id FROM models WHERE NAME = ?', model)
   if (!result){
     // The model isn't in the db
@@ -1316,19 +1353,17 @@ async function onLaunch({
   if (!memoryDB || !(combine || merge)){
     memoryDB = await createDB({file: null, diskDB, dbMutex}); // create new memoryDB
   } else if (!result){
-    const labelsLocation = modelPath ? p.join(modelPath, 'labels.txt') : null;
-    addNewModel({model, db:memoryDB, dbMutex, labelsLocation}).then(modelID => {
-      checkNewModel(modelID)
-    });
+    const labelsLocation = model === "birdnet+"
+      ? p.join(modelPath, "BirdNET+_V3.0_Global_12K_Labels.csv")
+      : modelPath ? p.join(modelPath, 'labels.txt') : null;
+    const modelID = await addNewModel({model, db:memoryDB, dbMutex, labelsLocation});
+    checkNewModel(modelID);
   }
   const db = STATE.mode === 'analyse'
     ? memoryDB
     : diskDB;
   STATE.update({ db });
-  const onnxGPU = (perch || ['birdnet3', 'birdnet+'].includes(STATE.model)) 
-    && STATE.detect.backend === 'webgpu';
-  threads = onnxGPU ? 1 : threads;
-  spawnPredictWorkers(model, batchSize, threads);
+  if (!modelAssetsReady) spawnPredictWorkers(model, batchSize, threads);
 }
 
 /**
@@ -3338,6 +3373,12 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
         `Worker ${i} is suffering, shutting it down.`,
         e.message
       );
+      if (modelAssetsReject) {
+        const reject = modelAssetsReject;
+        modelAssetsResolve = null;
+        modelAssetsReject = null;
+        reject(new Error(`BirdNET+ worker ${i} failed before its model assets were ready: ${e.message}`));
+      }
       predictWorkers.splice(i, 1);
       worker.terminate();
     };
@@ -3348,7 +3389,8 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
     predictWorkers.push(worker);
     DEBUG && console.log("loading a worker");
     // Force birdnet3 / birdnet+ to cpu if not supported on GPU
-    const backend = ['birdnet3', 'birdnet+'].includes(STATE.model) && STATE.noOnnxGPU 
+    const usesCoreML = IS_APPLE_SILICON && model === "birdnet+";
+    const backend = !usesCoreML && ['birdnet3', 'birdnet+'].includes(STATE.model) && STATE.noOnnxGPU
           ? 'cpu' : STATE.detect.backend;
     worker.postMessage({
       message: "load",
@@ -4352,6 +4394,15 @@ async function parseMessage(e) {
       );
       break;
     }
+    case "model-assets-ready": {
+      if (modelAssetsResolve) {
+        const resolve = modelAssetsResolve;
+        modelAssetsResolve = null;
+        modelAssetsReject = null;
+        resolve(response.modelAssetsPath);
+      }
+      break;
+    }
     case "model-ready": {
       if (!SEEN_MODEL_READY) {
         READY_MODEL_WORKERS.add(response.worker);
@@ -4359,7 +4410,6 @@ async function parseMessage(e) {
           SEEN_MODEL_READY = true;
           sampleRate = response.sampleRate;
           const backend = response.backend;
-
           DEBUG && console.log(backend);
 
           UI.postMessage({
@@ -4373,6 +4423,12 @@ async function parseMessage(e) {
     case "onnxruntime-load-failure": {
       sendProgress("", 100);
       const {cause, model} = response;
+      if (modelAssetsReject) {
+        const reject = modelAssetsReject;
+        modelAssetsResolve = null;
+        modelAssetsReject = null;
+        reject(new Error(`${model} failed to load: ${cause || "unknown error"}`));
+      }
       generateAlert({message: 'noDLL', type: 'error', variables: {cause: cause || '', model}});
       console.warn(`${model} load failure: `, cause);
       UI.postMessage({event: "model-ready", message: "Model failed to load"});
@@ -4383,6 +4439,12 @@ async function parseMessage(e) {
       if (!SEEN_MODEL_READY) {
         SEEN_MODEL_READY = true;
         const error = response.error || new Error("Unknown error");
+        if (modelAssetsReject) {
+          const reject = modelAssetsReject;
+          modelAssetsResolve = null;
+          modelAssetsReject = null;
+          reject(error);
+        }
 
         if (error.message === "Failed to fetch") {
           error.message = "Model files missing or inaccessible";
