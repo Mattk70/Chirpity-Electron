@@ -3051,7 +3051,7 @@ const setUpWorkerMessaging = () => {
           config.models.birdnet3.backend = 'tensorflow';
           const coreMLModel = isCoreMLBirdNETPlus(config.selectedModel);
           if (!coreMLModel) config.models['birdnet+'].backend = 'tensorflow';
-          if (includes(['birdnet3', 'birdnet+'], config.selectedModel) && !coreMLModel) {
+          if (['birdnet3', 'birdnet+'].includes(config.selectedModel) && !coreMLModel) {
             document.getElementById('tensorflow').click();
           }
           updatePrefs('config.json', config)
