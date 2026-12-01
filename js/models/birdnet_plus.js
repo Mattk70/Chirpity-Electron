@@ -26,7 +26,7 @@ const execFileAsync = promisify(execFile);
 
 const MODEL_REPOSITORY = "Mattk70/Chirpity-models";
 const MODEL_RELEASES_URL = `https://api.github.com/repos/${MODEL_REPOSITORY}/releases/latest`;
-const ONNX_FILENAME = "BirdNET+_V3.0_Global_12K_FP16_conv1d_powfix.onnx";
+const ONNX_FILENAME = "model_fp16_gpu.onnx";
 const ONNX_ARCHIVE_FILENAME = "birdnet-plus-onnx.tar.gz";
 const COREML_ARCHIVE_FILENAME = "birdnet-plus-coreml-macos-arm64.tar.gz";
 const LABELS_FILENAME = "BirdNET+_V3.0_Global_12K_Labels.csv";
