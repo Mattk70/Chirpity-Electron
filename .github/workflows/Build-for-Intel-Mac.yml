@@ -144,9 +144,10 @@ jobs:
       - name: Install dependencies
         run: |
           npm install
-          # Lock onnxruntime-node to 1.23.2 – 1.24.1 has build issues on Intel Mac
-          npm install onnxruntime-node@1.23.2 --no-save
-
+          # Install self-built onnxruntime-node package (from build/onnxruntime/node) 
+          # to avoid downloading prebuilt binaries from GitHub releases. 
+          # The build is 1.31.1 and has only cpu and webgpu providers enabled, which is sufficient for Chirpity.
+          npm install ./build/onnxruntime/node
       - name: Set platform env vars for ffmpeg
         shell: bash
         run: |
