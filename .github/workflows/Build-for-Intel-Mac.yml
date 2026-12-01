@@ -144,11 +144,9 @@ jobs:
       - name: Install dependencies
         run: |
           npm install
-          # Install self-built onnxruntime-node package (from build/onnxruntime/node) 
-          # to avoid downloading prebuilt binaries from GitHub releases. 
+          # Copy self-built onnxruntime-node bindings (from build/onnxruntime/node)  
           # The build is 1.31.1 and has only cpu and webgpu providers enabled, which is sufficient for Chirpity.
-          npm install typescript@5.9.3
-          npm install ./build/onnxruntime/node
+          cp -R .build/onnxruntime/node/bin/napi-v6/darwin ./node_modules/onnxruntime-node/bin/napi-v6/darwin
       - name: Set platform env vars for ffmpeg
         shell: bash
         run: |
