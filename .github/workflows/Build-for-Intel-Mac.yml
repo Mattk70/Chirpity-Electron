@@ -147,6 +147,7 @@ jobs:
           # Install self-built onnxruntime-node package (from build/onnxruntime/node) 
           # to avoid downloading prebuilt binaries from GitHub releases. 
           # The build is 1.31.1 and has only cpu and webgpu providers enabled, which is sufficient for Chirpity.
+          npm install typescript@5.9.3
           npm install ./build/onnxruntime/node
       - name: Set platform env vars for ffmpeg
         shell: bash
