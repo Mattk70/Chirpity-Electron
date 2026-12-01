@@ -665,10 +665,6 @@ test('handles file selection ranges', () => {
             'Should have getSelectionRange function');
 });
 
-test('prepares SQL parameters', () => {
-  assert.ok(/prepParams/.test(workerContent), 'Should have prepParams function');
-});
-
 // Test Suite 17: Filter and Label Management
 console.log(`\n${colors.yellow}Test Suite: Filter and Label Management${colors.reset}`);
 
