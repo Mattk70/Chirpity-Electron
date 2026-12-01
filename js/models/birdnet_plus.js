@@ -448,7 +448,7 @@ async function loadModel(
   const freeDimensionOverrides = { 'batch': batchSize };
   const preferredOutputLocation = {
     'predictions': 'cpu',
-    [embeddingsName]: 'cpu',
+    'embeddings': 'cpu',
   }
   const threadOptions = { intraOpNumThreads:2, interOpNumThreads: 1 };
   const sessionOptions = { 
@@ -649,7 +649,7 @@ async function predictBatch(audio, keys, selection, queryMode) {
       });
       prediction = {
         batch: batchSize,
-        embeddings: outputs.embeddings_out.data,
+        embeddings: outputs.embeddings.data,
         predictions: outputs.predictions.data,
       };
     }
