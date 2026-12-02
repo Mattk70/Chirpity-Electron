@@ -40,11 +40,11 @@ test('Nocmig analyse works and second result is 61%', async ({ page }) => {
   await expect(secondResult(page)).toHaveText('61%');
 });
 
-test('BirdNET+ analyse works and second result is 92%', async ({ page }) => {
+test('BirdNET+ analyse works and second result is 82%', async ({ page }) => {
   console.log('BirdNET+ analyse test');
-  await runExampleAnalysis(page, 'birdnet3');
+  await runExampleAnalysis(page, 'birdnet+');
   await expect(page.locator('#speciesFilter').getByText('Redwing').first()).toBeVisible();
-  await expect(secondResult(page)).toHaveText('92%');
+  await expect(secondResult(page)).toHaveText('82%');
 });
 
 test('Perch works and second result is 35%', async ({ page }) => {
