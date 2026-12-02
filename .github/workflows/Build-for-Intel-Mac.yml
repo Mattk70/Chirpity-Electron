@@ -170,43 +170,42 @@ jobs:
       - name: Patch isbinaryfile for macOS signing
         run: |
           python3 - <<'PY'
-            from pathlib import Path
+          from pathlib import Path
+          path = Path("node_modules/@electron/osx-sign/node_modules/isbinaryfile/lib/index.js")
+          source = path.read_text()
 
-            path = Path("node_modules/@electron/osx-sign/node_modules/isbinaryfile/lib/index.js")
-            source = path.read_text()
+          old = """next(len) {
+                  const n = new Array();
+                  for (let i = 0; i < len; i++) {
+                      n[i] = this.nextByte();
+                  }
+                  return n;
+              }"""
 
-            old = """next(len) {
-                    const n = new Array();
-                    for (let i = 0; i < len; i++) {
-                        n[i] = this.nextByte();
-                    }
-                    return n;
-                }"""
+          new = """next(len) {
+                  const n = [];
 
-            new = """next(len) {
-                    const n = [];
+                  if (!Number.isSafeInteger(len) ||
+                      len < 0 ||
+                      len > this.fileBuffer.length - this.offset) {
+                      this.error = true;
+                      return n;
+                  }
 
-                    if (!Number.isSafeInteger(len) ||
-                        len < 0 ||
-                        len > this.fileBuffer.length - this.offset) {
-                        this.error = true;
-                        return n;
-                    }
+                  for (let i = 0; i < len; i++) {
+                      n[i] = this.nextByte();
+                  }
+                  return n;
+              }"""
 
-                    for (let i = 0; i < len; i++) {
-                        n[i] = this.nextByte();
-                    }
-                    return n;
-                }"""
-
-            if new in source:
-                print("isbinaryfile already patched")
-            elif old in source:
-                path.write_text(source.replace(old, new, 1))
-                print("Patched isbinaryfile")
-            else:
-                raise SystemExit("Could not find expected isbinaryfile code; refusing to continue")
-            PY
+          if new in source:
+              print("isbinaryfile already patched")
+          elif old in source:
+              path.write_text(source.replace(old, new, 1))
+              print("Patched isbinaryfile")
+          else:
+              raise SystemExit("Could not find expected isbinaryfile code; refusing to continue")
+          PY
       - name: Switch tracking to production ID
         shell: bash
         run: |

@@ -2354,7 +2354,7 @@ const defaultConfig = {
     nocmig: {displayName: 'Nocmig V2 (Beta)', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: null, batchSize: 8},  customListFile: ''},
   },
   local: true,
-  speciesThreshold: 0.5,
+  speciesThreshold: 0.1,
   useWeek: false,
   selectedModel: "birdnet",
   locale: "en",
