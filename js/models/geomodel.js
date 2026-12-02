@@ -165,7 +165,7 @@ const NOT_BIRDS = [
   "Water Drops", // Water Drops
 ];
 
-const geomodelLabelFile = path.resolve(__dirname, '../../BirdNET3/BirdNET+_Geomodel_V3.0.5_Global_14K_Labels.txt');
+const geomodelLabelFile = path.resolve(__dirname, '../../BirdNET3/BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt');
 
 
 
@@ -632,7 +632,7 @@ forceCPU = true;
 async function _init_() {
   DEBUG && console.log(`List generating model received load instruction.`);
   listModel = new Model( path.resolve(
-      __dirname, "../../BirdNET3/BirdNET+_Geomodel_V3.0.5_Global_14K_FP16.onnx"
+      __dirname, "../../BirdNET3/BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
     ).replace('app.asar', 'app.asar.unpacked'));
 
   const loaded = await listModel.loadModel();
