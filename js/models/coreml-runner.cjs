@@ -1,11 +1,9 @@
 const { spawn } = require("node:child_process");
-const os = require("node:os");
 
 const EMBEDDING_WIDTH = 1280;
 const TIMING_ENABLED = process.env.COREML_TIMING === "1";
-const IS_LITTLE_ENDIAN = os.endianness() === "LE";
 
-/** Long-lived bridge to the Swift/Core ML process. Create this in Electron's main process. */
+/** Long-lived bridge to the Swift/Core ML process.  */
 class CoreMLRunner {
   constructor(executablePath, modelPath) {
     this.child = spawn(executablePath, [modelPath], { stdio: ["pipe", "pipe", "pipe"] });
@@ -109,10 +107,6 @@ function writeChunk(stream, chunk) {
   return new Promise((resolve, reject) => {
     stream.write(chunk, error => error ? reject(error) : resolve());
   });
-}
-
-function elapsedMs(start) {
-  return Number(process.hrtime.bigint() - start) / 1e6;
 }
 
 module.exports = { CoreMLRunner };
