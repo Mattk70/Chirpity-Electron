@@ -1,3 +1,7 @@
+/**
+ * @file BirdNET+ inference worker, including model-release retrieval and audio batching.
+ */
+
 let ort;
 
 try {
@@ -49,6 +53,15 @@ let numClasses;
 const DEBUG = false;
 let modelPath;
 
+/**
+ * Request a GitHub resource, following only HTTPS redirects to trusted GitHub hosts.
+ *
+ * @param {string|URL} url - Initial request URL.
+ * @param {number} [redirects=0] - Number of redirects already followed.
+ * @param {Object<string, string>} [headers={}] - Request headers, preserved across redirects.
+ * @returns {Promise<import("node:http").IncomingMessage>} Successful HTTP response stream.
+ * @throws {Error} If the request fails, returns a non-200 status, times out, or redirects to an untrusted host.
+ */
 function getReleaseResponse(url, redirects = 0, headers = {}) {
   return new Promise((resolve, reject) => {
     const request = https.get(url, { headers }, response => {
@@ -84,6 +97,14 @@ function getReleaseResponse(url, redirects = 0, headers = {}) {
   });
 }
 
+/**
+ * Fetch the latest stable BirdNET+ release and select this platform's archive.
+ *
+ * Validates the release tag, asset name, download URL, size, and optional SHA-256 digest.
+ *
+ * @returns {Promise<{tag: string, assetName: string, assetUrl: string, assetSize: number, assetDigest?: string}>} Validated release metadata.
+ * @throws {Error} If GitHub cannot be reached or the latest release lacks a valid platform archive.
+ */
 async function getLatestModelRelease() {
   const response = await getReleaseResponse(MODEL_RELEASES_URL, 0, {
     Accept: "application/vnd.github+json",
@@ -138,6 +159,13 @@ async function getLatestModelRelease() {
   };
 }
 
+/**
+ * Check whether a model cache contains all required, non-empty runtime files.
+ *
+ * @param {string} cacheDirectory - Version-specific model cache directory.
+ * @returns {boolean} Whether the current platform's runtime and labels are ready.
+ * @throws {Error} If checking the cache fails for a reason other than a missing path.
+ */
 function isModelCacheReady(cacheDirectory) {
   const modelFile = path.join(cacheDirectory, ONNX_FILENAME);
   const labelsFile = path.join(cacheDirectory, LABELS_FILENAME);
@@ -161,6 +189,15 @@ function isModelCacheReady(cacheDirectory) {
   }
 }
 
+/**
+ * Record the most recently resolved model release for offline cache reuse.
+ *
+ * Metadata write failures are logged without preventing use of the verified model files.
+ *
+ * @param {string} modelRoot - Root directory containing BirdNET+ release caches.
+ * @param {string} tag - Release tag to persist.
+ * @returns {void}
+ */
 function saveLatestModelTag(modelRoot, tag) {
   const manifestPath = path.join(modelRoot, "latest.json");
   const temporaryPath = `${manifestPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
@@ -179,7 +216,12 @@ function saveLatestModelTag(modelRoot, tag) {
   }
 }
 
-// Create input tensor only once
+/**
+ * Allocate or reset the reusable audio batch buffer.
+ *
+ * @param {boolean} [force=false] - Recreate the buffer even if it already exists.
+ * @returns {void}
+ */
 function ensureBuffers(force) {
   if (!inputTensor || force) {
     inputData = new Float32Array(batchSize * MODEL_SAMPLE_COUNT);
@@ -192,7 +234,9 @@ function ensureBuffers(force) {
  * Download and cache the platform-specific BirdNET+ runtime files and labels from the latest model release.
  *
  * @param {string} modelCachePath - App model-cache directory under the user's data directory.
+ * @param {(percent: number) => void} [onDownloadProgress] - Callback for download progress from 0 to 100.
  * @returns {Promise<string>} Path to the cached model directory.
+ * @throws {Error} If no valid release or complete cached model can be obtained.
  */
 async function ensureModelFiles(modelCachePath, onDownloadProgress = () => {}) {
   if (!modelCachePath) {
@@ -414,6 +458,8 @@ async function ensureModelFiles(modelCachePath, onDownloadProgress = () => {}) {
  * @param {string} backend - `webgpu` to prefer WebGPU, or another value to use CPU only.
  * @param {number} batchSize - Fixed batch dimension supplied to ONNX Runtime.
  * @param {string} modelCachePath - App model-cache directory under the user's data directory.
+ * @param {(percent: number) => void} onDownloadProgress - Receives download progress percentages.
+ * @param {(modelDirectory: string) => void} onModelAssetsReady - Called once verified files are cached.
  * @returns {Promise<void>} Resolves when the session is ready.
  */
 async function loadModel(
@@ -615,7 +661,9 @@ const createAudioTensorBatch = (audioArray) => {
  *
  * @param {Float32Array[]} audioBuffer - Audio chunks to analyze.
  * @param {number[]} startSamples - Start offsets, in samples, for the chunks.
- * @returns {Promise<Array>} Processed timestamps, top class indices and probabilities, and embeddings.
+ * @param {boolean} selection - Whether to combine class scores across the selected audio.
+ * @param {boolean} queryMode - Whether to return embeddings for query searches.
+ * @returns {Promise<[number[], number[][], number[][], Float16Array[]]>} Timestamps, ranked class indices, probabilities, and embeddings.
  */
 function predictChunk(audioBuffer, startSamples, selection, queryMode) {
     const prediction = predictionQueue.then(() => {
@@ -627,13 +675,15 @@ function predictChunk(audioBuffer, startSamples, selection, queryMode) {
 }
 
 /**
- * Run BirdNET3 inference and extract the five highest-scoring classes and a normalized embedding for each input.
+ * Run BirdNET+ inference and extract the five highest-scoring classes and a normalized embedding for each input.
  *
  * The `keys` array is converted in place from sample offsets to seconds.
  *
- * @param {Float32Array} audio - Batched audio samples.
- * @param {number[]} keys - Sample offsets corresponding to the batch rows.
- * @returns {Promise<Array>} A tuple of timestamps, class-index arrays, probability arrays, and float16 embeddings.
+ * @param {Float32Array} audio - Batched audio samples in row-major order.
+ * @param {number[]} keys - Sample offsets corresponding to the batch rows; converted to seconds in place.
+ * @param {boolean} selection - Whether to combine class scores across the selected audio.
+ * @param {boolean} queryMode - Whether to return embeddings for query searches.
+ * @returns {Promise<[number[], number[][], number[][], Float16Array[]]>} Timestamps, ranked class indices, probabilities, and embeddings.
  */
 async function predictBatch(audio, keys, selection, queryMode) {
     const length = keys.length;
