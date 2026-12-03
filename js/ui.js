@@ -7097,7 +7097,8 @@ function changeSettingsMode(target) {
  */
 function showDBLocation(location) {
   document.getElementById('database-display')?.remove();
-  if (location) {
+  // Don't display the database location if it's not set or doesn't exist
+  if (location && fs.existsSync(location)) {
     const dbLocation = location.split(/[\\/]/).pop();
     const span = document.createElement("span");
     span.id = "database-display";
