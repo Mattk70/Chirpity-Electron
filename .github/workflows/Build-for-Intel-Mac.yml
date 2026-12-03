@@ -6,7 +6,7 @@ on:
     branches:
       - 'Development'
       - 'coreml2'
-      - 'no-preview-birdnet+'
+      - 'birdnet3-removed'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
