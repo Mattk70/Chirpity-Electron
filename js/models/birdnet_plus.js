@@ -470,24 +470,19 @@ async function loadModel(
   onDownloadProgress,
   onModelAssetsReady
 ) {
-  if (model === "birdnet+") {
-    const modelDirectory = await ensureModelFiles(
-      modelCachePath,
-      onDownloadProgress
-    );
-    onModelAssetsReady(modelDirectory);
-    if (IS_APPLE_SILICON) {
-      const coreMLModelDirectory = path.join(modelDirectory, "model_fp16.mlmodelc");
-      const helperPath = path.join(modelDirectory, "coreml-runner");
-      runner = new CoreMLRunner(helperPath, coreMLModelDirectory);
-      cancelled = false;
-      return;
-    }
-    modelPath = path.join(modelDirectory, ONNX_FILENAME);
-  } else {
-    modelPath = path.resolve(__dirname, "../../BirdNET3/birdnet_gem_webgpu_fast.onnx")
-      .replace("app.asar", "app.asar.unpacked");
+  const modelDirectory = await ensureModelFiles(
+    modelCachePath,
+    onDownloadProgress
+  );
+  onModelAssetsReady(modelDirectory);
+  if (IS_APPLE_SILICON) {
+    const coreMLModelDirectory = path.join(modelDirectory, "model_fp16.mlmodelc");
+    const helperPath = path.join(modelDirectory, "coreml-runner");
+    runner = new CoreMLRunner(helperPath, coreMLModelDirectory);
+    cancelled = false;
+    return;
   }
+  modelPath = path.join(modelDirectory, ONNX_FILENAME);
 
   const gpu = backend === 'webgpu';
   const providers = gpu ? ['webgpu'] : ['cpu'];

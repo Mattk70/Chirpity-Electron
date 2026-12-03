@@ -2348,7 +2348,6 @@ const defaultConfig = {
   list: "birds",
   models: {
     birdnet: {displayName: 'BirdNET', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: null, batchSize: 8},  customListFile: ''},
-    birdnet3: {displayName: 'BirdNET+ (preview 3.1)', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: 2, batchSize: 8},  customListFile: '', windowSize: 3},
     'birdnet+': {displayName: 'BirdNET+', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: 2, batchSize: 8},  customListFile: '', windowSize: 3},
     chirpity: {displayName: 'Nocmig', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: null, batchSize: 8},  customListFile: ''},
     nocmig: {displayName: 'Nocmig V2 (Beta)', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: null, batchSize: 8},  customListFile: ''},
@@ -3048,10 +3047,9 @@ const setUpWorkerMessaging = () => {
           break;
         }
         case "no-onnx-gpu": {
-          config.models.birdnet3.backend = 'tensorflow';
           const coreMLModel = isCoreMLBirdNETPlus(config.selectedModel);
           if (!coreMLModel) config.models['birdnet+'].backend = 'tensorflow';
-          if (['birdnet3', 'birdnet+'].includes(config.selectedModel) && !coreMLModel) {
+          if (['birdnet+'].includes(config.selectedModel) && !coreMLModel) {
             document.getElementById('tensorflow').click();
           }
           updatePrefs('config.json', config)
@@ -3166,12 +3164,10 @@ function removeOpenFile(file) {
  */
 
 const getLabelFile = () => {
-    return config.selectedModel === "birdnet+"
-      ? p.join(
-          birdnetPlusLabelsPath,
-          "BirdNET+_V3.0_Global_12K_Labels.csv"
-        )
-      : p.join(dirname, "BirdNET3", "BirdNET3_geomodel_labels.csv");
+  return  p.join(
+        birdnetPlusLabelsPath,
+        "BirdNET+_V3.0_Global_12K_Labels.csv"
+      )
 }
 /**
  * Display regions for detections that fall within the current spectrogram window.
@@ -5261,8 +5257,8 @@ const populateSpeciesModal = async ({included, excluded, place}) => {
   }
   const includedList = generateBirdIDList(included);
   const internalModel = config.selectedModel;
-  const classes = ["birdnet3", "birdnet+", "perch v2"].includes(internalModel) ? config.detect.classes.join(', ') : "";
-  const classesText = ["birdnet3", "birdnet+", "perch v2"].includes(internalModel) && ["nocturnal", "location", "birds"].includes(config.list) 
+  const classes = ["birdnet+", "perch v2"].includes(internalModel) ? config.detect.classes.join(', ') : "";
+  const classesText = ["birdnet+", "perch v2"].includes(internalModel) && ["nocturnal", "location", "birds"].includes(config.list) 
     ? utils.interpolate(i18.classesText, { classes: classes }) : "";
   const depending =
     config.useWeek &&
@@ -5496,7 +5492,7 @@ function filterResults({
  * Disable thread selection for ONNX models using WebGPU.
  */
 const updateThreadsSlider = () => {
-  const isOnnx = ['perch v2', 'birdnet3', 'birdnet+'].includes(config.selectedModel);
+  const isOnnx = ['perch v2', 'birdnet+'].includes(config.selectedModel);
   const isGPU = config.models[config.selectedModel].backend === 'webgpu';
   DOM.threadSlider.disabled = isOnnx && isGPU;
 }
@@ -5547,7 +5543,7 @@ const modelSettingsDisplay = () => {
   }
   // Hide threads slider for Onnx models
   const backend = config.models[model].backend;
-  const onnxGPU = ['birdnet3', 'birdnet+', 'perch v2'].includes(model) && backend === 'webgpu';
+  const onnxGPU = ['birdnet+', 'perch v2'].includes(model) && backend === 'webgpu';
   notOnnx.forEach((element) => element.classList.toggle("d-none", onnxGPU));
 
   const noMac = document.querySelectorAll(".no-mac");
@@ -5566,7 +5562,7 @@ const modelSettingsDisplay = () => {
   updateThreadsSlider();
   DOM.windowSize.classList.toggle(
     'd-none',
-    coreMLModel || !['birdnet3', 'birdnet+'].includes(model)
+    coreMLModel || !['birdnet+'].includes(model)
   );
   setClassesUIState();
 };
@@ -5575,7 +5571,7 @@ const modelSettingsDisplay = () => {
  * Show taxonomic-class filters only for supported model and list combinations.
  */
 const setClassesUIState = () => {
-  const showClasses = ["birdnet3", "birdnet+", "perch v2"].includes(config.selectedModel) 
+  const showClasses = ["birdnet+", "perch v2"].includes(config.selectedModel) 
     && ["location", "birds"].includes(config.list);
   DOM.classes.classList.toggle('d-none', !showClasses);
 }
@@ -9518,7 +9514,7 @@ async function updateModelOptions(customOnly){
   // Update the model selector options
   select.replaceChildren();
   // Add options
-  const builtInModels = ['nocmig', 'chirpity', 'birdnet', 'birdnet3', 'birdnet+'];
+  const builtInModels = ['nocmig', 'chirpity', 'birdnet', 'birdnet+'];
   const modelOptions = Object.fromEntries(
     Object.entries(config.models).filter(([model]) =>
       (builtInModels.includes(model) || dbModels.includes(model)) &&
@@ -9527,9 +9523,10 @@ async function updateModelOptions(customOnly){
   );
   // Add new options from the object
   for (const [model, opt] of Object.entries(modelOptions)) {
+    if (model === 'birdnet3') continue;
     const option = document.createElement('option');
     option.value = model;
-    option.disabled = ['birdnet3', 'birdnet+'].includes(model) && !STATE.isMember; // Disable birdnet3 and birdnet+ if not a member
+    option.disabled = ['birdnet+'].includes(model) && !STATE.isMember; // Disable birdnet+ if not a member
     option.textContent = opt.displayName;
     select.appendChild(option);
   }
