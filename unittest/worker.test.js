@@ -891,8 +891,8 @@ test('loads BirdNET+ geomodel list labels lazily from the downloaded cache', () 
   const geomodelPath = path.join(process.cwd(), 'js', 'models', 'geomodel.js');
   const geomodelContent = fs.readFileSync(geomodelPath, 'utf-8');
   assert.ok(
-    /path\.join\(modelPath,\s*"BirdNET\+_V3\.0_Global_12K_Labels\.csv"\)/.test(geomodelContent),
-    'Geomodel should resolve BirdNET+ labels from the downloaded model directory'
+    /path\.join\(__dirname,\s*"BirdNET3",\s*"BirdNET\+_V3\.0_Global_12K_Labels\.csv"\)/.test(geomodelContent),
+    'Geomodel should resolve BirdNET+ labels from the BirdNET3 model directory'
   );
   assert.ok(
     !/const BIRDNETPLUS_LABELS\s*=\s*getLabels/.test(geomodelContent),
