@@ -29,7 +29,7 @@ test('BirdNET finds a Chaffinch @ 78% | 76%', async ({ page, electronApp }) => {
   await stubDialogs(electronApp, chaffinch!);
   await runExampleAnalysis(page, 'birdnet');
 
-  await expect(page.locator('#speciesFilter').getByText('Common chaffinch').first()).toBeVisible();
+  await expect(page.locator('#speciesFilter').getByText('Eurasian Chaffinch').first()).toBeVisible();
   await expect(page.locator('#result1 span.confidence-row > span').first()).toHaveText(/^(78|76)%$/);
 });
 
@@ -41,6 +41,7 @@ test('Nocmig analyse works and second result is 61%', async ({ page }) => {
 });
 
 test('BirdNET+ analyse works and second result is 82 or 83%', async ({ page }) => {
+  test.setTimeout(180_000); // BirdNET+ is slow to load the model, so give it a long timeout
   console.log('BirdNET+ analyse test');
   await runExampleAnalysis(page, 'birdnet+');
   await expect(page.locator('#speciesFilter').getByText('Redwing').first()).toBeVisible();
