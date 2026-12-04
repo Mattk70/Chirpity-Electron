@@ -780,12 +780,14 @@ async function handleMessage(e) {
       try {
         const tag = args.alteredOrNew;
         if (tag?.name) {
-          const query = await STATE.db.runAsync(
-            `INSERT INTO tags (id, name) VALUES (?, ?)
-            ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
-            tag.id,
-            tag.name
-          );
+          [memoryDB, diskDB].forEach(db => {
+            db.runAsync(
+              `INSERT INTO tags (id, name) VALUES (?, ?)
+              ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
+              tag.id,
+              tag.name
+            );
+            });
         }
         const result = await STATE.db.allAsync("SELECT id, name FROM tags");
         UI.postMessage({ event: "tags", tags: result, init: false });

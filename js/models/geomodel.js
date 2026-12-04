@@ -45,7 +45,9 @@ let DEBUG = false;
  * @returns {string[]} Labels formatted as `scientific_common_class`.
  */
 function getLabels(model, modelPath) {
-  const labelFile = path.join(__dirname, "BirdNET3", "BirdNET+_V3.0_Global_12K_Labels.csv");
+  const labelFile = modelPath 
+    ? path.join(modelPath, "BirdNET+_V3.0_Global_12K_Labels.csv") 
+    : path.join(__dirname, "BirdNET3", "BirdNET+_V3.0_Global_12K_Labels.csv");
   const fileContents = fs.readFileSync(labelFile, "utf8");
   return fileContents
     .trim()
