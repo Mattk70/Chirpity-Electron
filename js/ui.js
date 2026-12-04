@@ -9803,7 +9803,7 @@ async function videoCapture(btn) {
         }
       }
     });
- 
+
     // User cancelled/stopped display capture
     videoTrack.onended = () => {
       if (recorder.state !== 'inactive') {
