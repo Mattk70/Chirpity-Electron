@@ -1,6 +1,8 @@
 import { test, expect, stubDialogs } from './fixtures';
 import { changeSettings, importModel, runExampleAnalysis, openExampleFile } from './helpers';
 import { click } from './click';
+import fs from 'node:fs';
+import path from 'node:path';
 
 // No describe.configure({mode:'parallel'}) needed: every test has its own app + profile,
 // so tests are independent and safe to run in parallel (or not).
@@ -40,12 +42,43 @@ test('Nocmig analyse works and second result is 61%', async ({ page }) => {
   await expect(secondResult(page)).toHaveText('61%');
 });
 
-test('BirdNET+ analyse works and second result is 82 or 83%', async ({ page }) => {
+test('BirdNET+ analyse works and its versioned model cache is ready', async ({ page, electronApp }) => {
   test.setTimeout(180_000); // BirdNET+ is slow to load the model, so give it a long timeout
   console.log('BirdNET+ analyse test');
   await runExampleAnalysis(page, 'birdnet+');
   await expect(page.locator('#speciesFilter').getByText('Redwing').first()).toBeVisible();
   await expect(secondResult(page)).toHaveText(/^8(2|3)%$/);
+
+  const userDataPath = await electronApp.evaluate(({ app }) => app.getPath('userData'));
+  const modelRoot = path.join(userDataPath, 'models', 'birdnet-plus');
+  const { tag } = JSON.parse(fs.readFileSync(path.join(modelRoot, 'latest.json'), 'utf8'));
+  expect(tag).toMatch(/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
+
+  const modelDirectory = path.join(modelRoot, tag);
+  expect(fs.statSync(path.join(modelDirectory, 'BirdNET+_V3.0_Global_12K_Labels.csv')).size).toBeGreaterThan(0);
+  if (process.platform === 'darwin' && process.arch === 'arm64') {
+    expect(fs.statSync(path.join(modelDirectory, 'coreml-runner')).mode & 0o111).toBeGreaterThan(0);
+    expect(fs.readdirSync(path.join(modelDirectory, 'model_fp16.mlmodelc')).length).toBeGreaterThan(0);
+  } else {
+    expect(fs.statSync(path.join(modelDirectory, 'model_fp16_gpu.onnx')).size).toBeGreaterThan(0);
+  }
+});
+
+test('Escape cancels the initial BirdNET+ model download', async ({ page }) => {
+  const birdnetPlusOption = page.locator('#model-to-use option[value="birdnet+"]');
+  test.skip(await birdnetPlusOption.isDisabled(), 'BirdNET+ is unavailable in this test account');
+  const previousModel = await page.locator('#model-to-use').inputValue();
+  test.skip(previousModel === 'birdnet+', 'BirdNET+ was already selected at app startup');
+
+  await changeSettings(page, 'select', '#detections-heading', '#model-to-use', 'birdnet+');
+  await expect(page.locator('#update-progress')).toContainText(
+    'Downloading BirdNET+ on first use',
+    { timeout: 60_000 }
+  );
+  await page.keyboard.press('Escape');
+
+  await expect(page.locator('#model-to-use')).toHaveValue(previousModel, { timeout: 60_000 });
+  await expect(page.locator('#update-progress')).toBeHidden();
 });
 
 test('Perch works and second result is 35%', async ({ page }) => {

@@ -53,6 +53,7 @@ let index = 0, predictionStart;
 let sampleRate; // Should really make this a property of the model
 let predictWorkers = [];
 let modelLoadGeneration = 0;
+let modelDownloadWorker = null;
 let UI;
 let initialiseResolve;
 let initialiseReject;
@@ -444,15 +445,22 @@ async function handleMessage(e) {
   const args = e.data;
   const action = args.action;
   DEBUG && console.log("message received", action);
-  if (! ["_init_", "update-state","create message port"].includes(action)) {
+  if (! ["_init_", "update-state", "create message port", "cancel-model-download"].includes(action)) {
     // Wait until _init_ or onLaunch completes before processing other messages
     await INITIALISED;
   }
   switch (action) {
+    case "cancel-model-download": {
+      if (modelDownloadWorker !== null) {
+        predictWorkers[modelDownloadWorker]?.postMessage({ message: "cancel-model-download" });
+      }
+      break;
+    }
     case "_init_": {
       let { model, batchSize, threads, backend, list, modelPath, windowSize } = args;
       const t0 = Date.now();
       STATE.detect.backend = backend;
+      const restoreOptions = getModelRestoreOptions(args);
       try {
         await (async () => {
           LIST_WORKER = await spawnListWorker().catch(error => console.warn('Otherwise unhandled error spawning listworker', error.message));
@@ -467,8 +475,17 @@ async function handleMessage(e) {
               windowSize
             });
           } catch (e) {
-            generateAlert({message: `Model ${model} failed to load.`})
-            console.warn (`Model ${model} failed to load with ${backend} backend`, e.message || e)
+            if (e.name === "AbortError") {
+              await terminateWorkers();
+              await onLaunch(restoreOptions);
+              UI.postMessage({
+                event: "model-download-cancelled",
+                restoredModel: restoreOptions.model,
+              });
+            } else {
+              generateAlert({message: `Model ${model} failed to load.`})
+              console.warn (`Model ${model} failed to load with ${backend} backend`, e.message || e)
+            }
           }
         })();  
         initialiseResolve();        // resolve INITIALISED
@@ -812,6 +829,7 @@ async function handleMessage(e) {
     }
     case "load-model": {
       modelLoadGeneration++;
+      const restoreOptions = getModelRestoreOptions(args);
       const run = STATE.currentRun;
       if (run) {
         run.cancelled = true;
@@ -819,7 +837,16 @@ async function handleMessage(e) {
         STATE.workerQueue?.cancelAll("Prediction aborted");
       }      
       await terminateWorkers();
-      INITIALISED = await onLaunch(args);
+      INITIALISED = onLaunch(args).catch(async error => {
+        if (error.name !== "AbortError") throw error;
+        await terminateWorkers();
+        await onLaunch(restoreOptions);
+        UI.postMessage({
+          event: "model-download-cancelled",
+          restoredModel: restoreOptions.model,
+        });
+      });
+      await INITIALISED;
       await resetEstimates();
       break;
     }
@@ -985,6 +1012,30 @@ async function handleMessage(e) {
       UI.postMessage("Worker communication lines open");
     }
   }
+}
+
+function getModelRestoreOptions(requestedOptions) {
+  if (
+    STATE.model &&
+    STATE.model !== requestedOptions.model &&
+    predictWorkers.length
+  ) {
+    return {
+      model: STATE.model,
+      batchSize: BATCH_SIZE,
+      threads: predictWorkers.length || NUM_WORKERS || 1,
+      backend: STATE.detect.backend,
+      modelPath: STATE.modelPath,
+      windowSize: WINDOW_SIZE,
+    };
+  }
+  return {
+    model: "birdnet",
+    batchSize: 8,
+    threads: requestedOptions.threads || 1,
+    backend: "tensorflow",
+    windowSize: 3,
+  };
 }
 
 ipcRenderer.on("new-client", async (event) => {
@@ -4384,6 +4435,10 @@ async function parseMessage(e) {
   switch (response.message) {
 
     case "model-download-progress": {
+      if (modelDownloadWorker === null) {
+        modelDownloadWorker = response.worker;
+        UI.postMessage({ event: "model-download-state", active: true });
+      }
       sendProgress(
         "Downloading ${model} on first use",
         response.percent,
@@ -4393,11 +4448,31 @@ async function parseMessage(e) {
       break;
     }
     case "model-assets-ready": {
+      if (modelDownloadWorker === response.worker) {
+        modelDownloadWorker = null;
+        UI.postMessage({ event: "model-download-state", active: false });
+      }
       if (modelAssetsResolve) {
         const resolve = modelAssetsResolve;
         modelAssetsResolve = null;
         modelAssetsReject = null;
         resolve(response.modelAssetsPath);
+      }
+      break;
+    }
+    case "model-download-cancelled": {
+      if (modelDownloadWorker === response.worker) {
+        modelDownloadWorker = null;
+        UI.postMessage({ event: "model-download-state", active: false });
+        sendProgress("", 100);
+        if (modelAssetsReject) {
+          const reject = modelAssetsReject;
+          modelAssetsResolve = null;
+          modelAssetsReject = null;
+          const error = new Error("Model download cancelled");
+          error.name = "AbortError";
+          reject(error);
+        }
       }
       break;
     }
@@ -4419,6 +4494,8 @@ async function parseMessage(e) {
       break;
     }
     case "onnxruntime-load-failure": {
+      modelDownloadWorker = null;
+      UI.postMessage({ event: "model-download-state", active: false });
       sendProgress("", 100);
       const {cause, model} = response;
       if (modelAssetsReject) {
@@ -4433,6 +4510,8 @@ async function parseMessage(e) {
       break;
     }
     case "model-error": {
+      modelDownloadWorker = null;
+      UI.postMessage({ event: "model-download-state", active: false });
       sendProgress("", 100);
       if (!SEEN_MODEL_READY) {
         SEEN_MODEL_READY = true;

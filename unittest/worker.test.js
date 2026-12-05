@@ -903,19 +903,44 @@ test('loads BirdNET+ geomodel list labels lazily from the downloaded cache', () 
 test('resolves BirdNET+ updates from the independent latest model release', () => {
   const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
   const modelContent = fs.readFileSync(modelPath, 'utf-8');
+  const cachePath = path.join(process.cwd(), 'js', 'models', 'model_cache.js');
+  const cacheContent = fs.readFileSync(cachePath, 'utf-8');
   assert.ok(
     modelContent.includes('const MODEL_REPOSITORY = "Mattk70/Chirpity-models";') &&
       modelContent.includes('https://api.github.com/repos/${MODEL_REPOSITORY}/releases/latest'),
     'BirdNET+ should query the dedicated model repository latest release'
   );
   assert.ok(
-    /path\.join\(modelRoot,\s*release\.tag\)/.test(modelContent),
+    /path\.join\(modelRoot,\s*release\.tag\)/.test(cacheContent),
     'Each model release should have a distinct cache directory'
   );
   assert.ok(
-    /latest\.json/.test(modelContent) && /using cached release/.test(modelContent),
+    /latest\.json/.test(cacheContent) && /using cached release/.test(cacheContent),
     'Previously cached model files should remain usable when GitHub is unavailable'
   );
+});
+
+test('cancelling startup restores the bundled model instead of retrying BirdNET+', () => {
+  const start = workerContent.indexOf('function getModelRestoreOptions(requestedOptions)');
+  const end = workerContent.indexOf('\nipcRenderer.on("new-client"', start);
+  assert.ok(start >= 0 && end > start, 'Worker should define model-load recovery options');
+  const source = workerContent.slice(start, end);
+  const context = {
+    STATE: {
+      model: 'birdnet+',
+      detect: { backend: 'webgpu' },
+      modelPath: undefined,
+    },
+    predictWorkers: [],
+    BATCH_SIZE: 16,
+    NUM_WORKERS: 1,
+    WINDOW_SIZE: 3,
+  };
+  const getRestoreOptions = vm.runInNewContext(
+    `${source}; getModelRestoreOptions;`,
+    context
+  );
+  assert.equal(getRestoreOptions({ model: 'birdnet+' }).model, 'birdnet');
 });
 
 async function printSummary() {

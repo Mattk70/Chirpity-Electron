@@ -23,10 +23,8 @@ const path = require("node:path");
 const { execFile } = require("node:child_process");
 const https = require("node:https");
 const { promisify } = require("node:util");
-const { pipeline } = require("node:stream/promises");
-const { Transform } = require("node:stream");
-const { createHash } = require("node:crypto");
 const execFileAsync = promisify(execFile);
+const { downloadReleaseAsset, ensureModelCache } = require("./model_cache");
 
 const MODEL_REPOSITORY = "Mattk70/Chirpity-models";
 const MODEL_RELEASES_URL = `https://api.github.com/repos/${MODEL_REPOSITORY}/releases/latest`;
@@ -35,7 +33,6 @@ const ONNX_ARCHIVE_FILENAME = "birdnet-plus-onnx.tar.gz";
 const COREML_ARCHIVE_FILENAME = "birdnet-plus-coreml-macos-arm64.tar.gz";
 const LABELS_FILENAME = "BirdNET+_V3.0_Global_12K_Labels.csv";
 const IS_APPLE_SILICON = process.platform === "darwin" && process.arch === "arm64";
-const CACHE_LOCK_TIMEOUT = 2 * 60 * 1000;
 const MODEL_SAMPLE_COUNT = 96000;
 let inputTensor = null;
 let inputData = null;   // persistent Float32Array backing the tensor
@@ -52,6 +49,7 @@ const sampleRate = 32000;
 let numClasses;
 const DEBUG = false;
 let modelPath;
+let modelLoadAbortController;
 
 /**
  * Request a GitHub resource, following only HTTPS redirects to trusted GitHub hosts.
@@ -62,9 +60,9 @@ let modelPath;
  * @returns {Promise<import("node:http").IncomingMessage>} Successful HTTP response stream.
  * @throws {Error} If the request fails, returns a non-200 status, times out, or redirects to an untrusted host.
  */
-function getReleaseResponse(url, redirects = 0, headers = {}) {
+function getReleaseResponse(url, redirects = 0, headers = {}, signal) {
   return new Promise((resolve, reject) => {
-    const request = https.get(url, { headers }, response => {
+    const request = https.get(url, { headers, signal }, response => {
       const status = response.statusCode || 0;
       if ([301, 302, 303, 307, 308].includes(status)) {
         response.resume();
@@ -80,7 +78,7 @@ function getReleaseResponse(url, redirects = 0, headers = {}) {
           reject(new Error("BirdNET+ download redirected to an untrusted URL"));
           return;
         }
-        getReleaseResponse(redirectedUrl, redirects + 1, headers).then(resolve, reject);
+        getReleaseResponse(redirectedUrl, redirects + 1, headers, signal).then(resolve, reject);
         return;
       }
       if (status !== 200) {
@@ -105,12 +103,12 @@ function getReleaseResponse(url, redirects = 0, headers = {}) {
  * @returns {Promise<{tag: string, assetName: string, assetUrl: string, assetSize: number, assetDigest?: string}>} Validated release metadata.
  * @throws {Error} If GitHub cannot be reached or the latest release lacks a valid platform archive.
  */
-async function getLatestModelRelease() {
+async function getLatestModelRelease(signal) {
   const response = await getReleaseResponse(MODEL_RELEASES_URL, 0, {
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
     "User-Agent": "Chirpity-Electron",
-  });
+  }, signal);
   const chunks = [];
   for await (const chunk of response) chunks.push(chunk);
 
@@ -190,33 +188,6 @@ function isModelCacheReady(cacheDirectory) {
 }
 
 /**
- * Record the most recently resolved model release for offline cache reuse.
- *
- * Metadata write failures are logged without preventing use of the verified model files.
- *
- * @param {string} modelRoot - Root directory containing BirdNET+ release caches.
- * @param {string} tag - Release tag to persist.
- * @returns {void}
- */
-function saveLatestModelTag(modelRoot, tag) {
-  const manifestPath = path.join(modelRoot, "latest.json");
-  const temporaryPath = `${manifestPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
-  try {
-    fs.writeFileSync(temporaryPath, JSON.stringify({ tag }), { flag: "wx" });
-    fs.renameSync(temporaryPath, manifestPath);
-  } catch (error) {
-    try {
-      fs.unlinkSync(temporaryPath);
-    } catch (cleanupError) {
-      if (cleanupError.code !== "ENOENT") {
-        console.warn("Could not remove temporary BirdNET+ release metadata:", cleanupError.message);
-      }
-    }
-    console.warn("Could not save latest BirdNET+ release metadata:", error.message);
-  }
-}
-
-/**
  * Allocate or reset the reusable audio batch buffer.
  *
  * @param {boolean} [force=false] - Recreate the buffer even if it already exists.
@@ -230,225 +201,109 @@ function ensureBuffers(force) {
 }
 
 
+async function installModelArchive(_release, archivePath, extractedDirectory, signal) {
+  const { stdout: archiveEntries } = await execFileAsync(
+    "tar",
+    ["-tzf", archivePath],
+    { maxBuffer: 10 * 1024 * 1024, signal }
+  );
+  const entries = archiveEntries.split(/\r?\n/).filter(Boolean);
+  const normalizedEntries = entries.map(entry =>
+    path.posix.normalize(entry.replace(/\/$/, ""))
+  );
+  const safeEntries = entries.every(entry => {
+    const relativeEntry = entry.replace(/\/$/, "");
+    const segments = relativeEntry.split("/");
+    const normalized = path.posix.normalize(relativeEntry);
+    if (
+      !relativeEntry ||
+      path.posix.isAbsolute(entry) ||
+      segments.some(segment => segment === "..")
+    ) {
+      return false;
+    }
+    if (normalized === LABELS_FILENAME) return true;
+    if (IS_APPLE_SILICON) {
+      return normalized === "coreml-runner" ||
+        normalized === "model_fp16.mlmodelc" ||
+        normalized.startsWith("model_fp16.mlmodelc/");
+    }
+    return normalized === ONNX_FILENAME;
+  });
+  const requiredEntries = IS_APPLE_SILICON
+    ? ["coreml-runner", LABELS_FILENAME]
+    : [ONNX_FILENAME, LABELS_FILENAME];
+  const hasRequiredEntries = requiredEntries.every(entry =>
+    normalizedEntries.includes(entry)
+  );
+  const hasUniqueEntries = new Set(normalizedEntries).size === normalizedEntries.length;
+  const { stdout: archiveDetails } = await execFileAsync(
+    "tar",
+    ["-tvzf", archivePath],
+    { maxBuffer: 10 * 1024 * 1024, signal }
+  );
+  const safeEntryTypes = archiveDetails.split(/\r?\n/).filter(Boolean)
+    .every(entry => entry[0] === "-" || (IS_APPLE_SILICON && entry[0] === "d"));
+  if (
+    !entries.length ||
+    !safeEntries ||
+    !hasRequiredEntries ||
+    !hasUniqueEntries ||
+    !safeEntryTypes
+  ) {
+    throw new Error("The BirdNET+ release archive contains unexpected files");
+  }
+  await execFileAsync("tar", ["-xzf", archivePath, "-C", extractedDirectory], { signal });
+  const extractedLabels = path.join(extractedDirectory, LABELS_FILENAME);
+  if (
+    !fs.statSync(extractedLabels).isFile() ||
+    fs.statSync(extractedLabels).size === 0
+  ) {
+    throw new Error("The BirdNET+ release archive contains missing or empty labels");
+  }
+  if (IS_APPLE_SILICON) {
+    const extractedHelper = path.join(extractedDirectory, "coreml-runner");
+    const extractedModel = path.join(extractedDirectory, "model_fp16.mlmodelc");
+    if (!fs.statSync(extractedHelper).isFile() || !fs.statSync(extractedModel).isDirectory()) {
+      throw new Error("The BirdNET+ Core ML release archive has an invalid layout");
+    }
+    fs.accessSync(extractedHelper, fs.constants.X_OK);
+    if (fs.readdirSync(extractedModel).length === 0) {
+      throw new Error("The BirdNET+ Core ML release archive contains an empty model");
+    }
+  } else {
+    const extractedModel = path.join(extractedDirectory, ONNX_FILENAME);
+    if (!fs.statSync(extractedModel).isFile() || fs.statSync(extractedModel).size === 0) {
+      throw new Error("The BirdNET+ ONNX release archive contains a missing or empty model");
+    }
+  }
+}
+
 /**
- * Download and cache the platform-specific BirdNET+ runtime files and labels from the latest model release.
+ * Get the verified BirdNET+ model directory, downloading the current release if needed.
  *
  * @param {string} modelCachePath - App model-cache directory under the user's data directory.
  * @param {(percent: number) => void} [onDownloadProgress] - Callback for download progress from 0 to 100.
  * @returns {Promise<string>} Path to the cached model directory.
- * @throws {Error} If no valid release or complete cached model can be obtained.
  */
-async function ensureModelFiles(modelCachePath, onDownloadProgress = () => {}) {
-  if (!modelCachePath) {
-    throw new Error("BirdNET+ model cache path was not provided");
-  }
-
-  const modelRoot = path.join(modelCachePath, "birdnet-plus");
-  fs.mkdirSync(modelRoot, { recursive: true });
-  let release;
-  let cacheDirectory;
-  try {
-    release = await getLatestModelRelease();
-    cacheDirectory = path.join(modelRoot, release.tag);
-  } catch (error) {
-    const manifestPath = path.join(modelRoot, "latest.json");
-    let cachedTag;
-    try {
-      cachedTag = JSON.parse(fs.readFileSync(manifestPath, "utf8")).tag;
-    } catch (manifestError) {
-      if (manifestError.code === "ENOENT") throw error;
-      throw new Error(`Could not read cached BirdNET+ release metadata: ${manifestError.message}`);
-    }
-    if (!/^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(cachedTag || "")) {
-      throw new Error(`Invalid cached BirdNET+ model release tag: ${cachedTag}`);
-    }
-    cacheDirectory = path.join(modelRoot, cachedTag);
-    if (!isModelCacheReady(cacheDirectory)) {
-      throw new Error(`Could not check for BirdNET+ model updates and cached release ${cachedTag} is incomplete: ${error.message}`);
-    }
-    console.warn(`Could not check for BirdNET+ model updates; using cached release ${cachedTag}:`, error.message);
-    return cacheDirectory;
-  }
-  if (isModelCacheReady(cacheDirectory)) {
-    saveLatestModelTag(modelRoot, release.tag);
-    return cacheDirectory;
-  }
-
-  const lockPath = `${cacheDirectory}.lock`;
-  const lockToken = `${process.pid}:${Date.now()}:${Math.random()}`;
-  while (true) {
-    try {
-      const lock = fs.openSync(lockPath, "wx");
-      try {
-        fs.writeFileSync(lock, lockToken);
-      } catch (error) {
-        fs.closeSync(lock);
-        fs.unlinkSync(lockPath);
-        throw error;
-      }
-      fs.closeSync(lock);
-      break;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      if (isModelCacheReady(cacheDirectory)) return cacheDirectory;
-      try {
-        if (Date.now() - fs.statSync(lockPath).mtimeMs > CACHE_LOCK_TIMEOUT) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch (statError) {
-        if (statError.code !== "ENOENT") throw statError;
-      }
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
-  }
-
-  const lockHeartbeat = setInterval(() => {
-    const now = new Date();
-    try {
-      if (fs.readFileSync(lockPath, "utf8") !== lockToken) return;
-      fs.utimesSync(lockPath, now, now);
-    } catch (error) {
-      console.warn("Could not refresh BirdNET+ download lock:", error.message);
-    }
-  }, 30_000);
-  let stagingDirectory;
-  try {
-    stagingDirectory = fs.mkdtempSync(path.join(path.dirname(cacheDirectory), ".birdnet-plus-"));
-    if (isModelCacheReady(cacheDirectory)) return cacheDirectory;
-    const downloadPath = path.join(stagingDirectory, release.assetName);
-    let downloadedBytes = 0;
-    let lastProgress = -1;
-    const hash = createHash("sha256");
-    const reportProgress = percent => {
-      if (percent === lastProgress) return;
-      lastProgress = percent;
-      onDownloadProgress(percent);
-    };
-    reportProgress(0);
-    const response = await getReleaseResponse(release.assetUrl);
-    const contentLength = Number(response.headers["content-length"]);
-    if (contentLength > 0 && contentLength !== release.assetSize) {
-      throw new Error(`BirdNET+ release archive size did not match release metadata (${contentLength} vs ${release.assetSize} bytes)`);
-    }
-    const countBytes = new Transform({
-      transform(chunk, _encoding, callback) {
-        downloadedBytes += chunk.length;
-        hash.update(chunk);
-        const percent = release.assetSize > 0
-          ? Math.min(99, Math.floor(downloadedBytes / release.assetSize * 100))
-          : 0;
-        reportProgress(percent);
-        callback(null, chunk);
-      },
-    });
-    await pipeline(
-      response,
-      countBytes,
-      fs.createWriteStream(downloadPath, { flags: "wx" })
-    );
-    if (downloadedBytes !== release.assetSize) {
-      throw new Error(`BirdNET+ download was incomplete (${downloadedBytes} of ${release.assetSize} bytes)`);
-    }
-    if (
-      release.assetDigest &&
-      `sha256:${hash.digest("hex")}`.toLowerCase() !== release.assetDigest.toLowerCase()
-    ) {
-      throw new Error(`BirdNET+ release archive failed its SHA-256 check (${release.tag})`);
-    }
-    reportProgress(100);
-
-    const extractedDirectory = path.join(stagingDirectory, "extracted");
-    fs.mkdirSync(extractedDirectory);
-    const { stdout: archiveEntries } = await execFileAsync(
-      "tar",
-      ["-tzf", downloadPath],
-      { maxBuffer: 10 * 1024 * 1024 }
-    );
-    const entries = archiveEntries.split(/\r?\n/).filter(Boolean);
-    const normalizedEntries = entries.map(entry =>
-      path.posix.normalize(entry.replace(/\/$/, ""))
-    );
-    const safeEntries = entries.every(entry => {
-      const relativeEntry = entry.replace(/\/$/, "");
-      const segments = relativeEntry.split("/");
-      const normalized = path.posix.normalize(relativeEntry);
-      if (
-        !relativeEntry ||
-        path.posix.isAbsolute(entry) ||
-        segments.some(segment => segment === "..")
-      ) {
-        return false;
-      }
-      if (normalized === LABELS_FILENAME) return true;
-      if (IS_APPLE_SILICON) {
-        return normalized === "coreml-runner" ||
-          normalized === "model_fp16.mlmodelc" ||
-          normalized.startsWith("model_fp16.mlmodelc/");
-      }
-      return normalized === ONNX_FILENAME;
-    });
-    const requiredEntries = IS_APPLE_SILICON
-      ? ["coreml-runner", LABELS_FILENAME]
-      : [ONNX_FILENAME, LABELS_FILENAME];
-    const hasRequiredEntries = requiredEntries.every(entry =>
-      normalizedEntries.includes(entry)
-    );
-    const hasUniqueEntries = new Set(normalizedEntries).size === normalizedEntries.length;
-    const { stdout: archiveDetails } = await execFileAsync(
-      "tar",
-      ["-tvzf", downloadPath],
-      { maxBuffer: 10 * 1024 * 1024 }
-    );
-    const safeEntryTypes = archiveDetails.split(/\r?\n/).filter(Boolean)
-      .every(entry => entry[0] === "-" || (IS_APPLE_SILICON && entry[0] === "d"));
-    if (
-      !entries.length ||
-      !safeEntries ||
-      !hasRequiredEntries ||
-      !hasUniqueEntries ||
-      !safeEntryTypes
-    ) {
-      throw new Error("The BirdNET+ release archive contains unexpected files");
-    }
-    await execFileAsync("tar", ["-xzf", downloadPath, "-C", extractedDirectory]);
-    const extractedLabels = path.join(extractedDirectory, LABELS_FILENAME);
-    if (
-      !fs.statSync(extractedLabels).isFile() ||
-      fs.statSync(extractedLabels).size === 0
-    ) {
-      throw new Error("The BirdNET+ release archive contains missing or empty labels");
-    }
-    if (IS_APPLE_SILICON) {
-      const extractedHelper = path.join(extractedDirectory, "coreml-runner");
-      const extractedModel = path.join(extractedDirectory, "model_fp16.mlmodelc");
-      if (!fs.statSync(extractedHelper).isFile() || !fs.statSync(extractedModel).isDirectory()) {
-        throw new Error("The BirdNET+ Core ML release archive has an invalid layout");
-      }
-      fs.accessSync(extractedHelper, fs.constants.X_OK);
-      if (fs.readdirSync(extractedModel).length === 0) {
-        throw new Error("The BirdNET+ Core ML release archive contains an empty model");
-      }
-    } else {
-      const extractedModel = path.join(extractedDirectory, ONNX_FILENAME);
-      if (!fs.statSync(extractedModel).isFile() || fs.statSync(extractedModel).size === 0) {
-        throw new Error("The BirdNET+ ONNX release archive contains a missing or empty model");
-      }
-    }
-
-    fs.rmSync(cacheDirectory, { recursive: true, force: true });
-    fs.renameSync(extractedDirectory, cacheDirectory);
-    saveLatestModelTag(modelRoot, release.tag);
-    return cacheDirectory;
-  } finally {
-    clearInterval(lockHeartbeat);
-    if (stagingDirectory) fs.rmSync(stagingDirectory, { recursive: true, force: true });
-    try {
-      if (fs.readFileSync(lockPath, "utf8") === lockToken) fs.unlinkSync(lockPath);
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-  }
+function ensureModelFiles(modelCachePath, onDownloadProgress = () => {}, signal) {
+  return ensureModelCache({
+    modelCachePath,
+    cacheName: "birdnet-plus",
+    getLatestRelease: () => getLatestModelRelease(signal),
+    isCacheReady: isModelCacheReady,
+    downloadAsset: (release, destinationPath, onProgress) =>
+      downloadReleaseAsset({
+        release,
+        destinationPath,
+        getResponse: (url, downloadSignal) => getReleaseResponse(url, 0, {}, downloadSignal),
+        onProgress,
+        signal,
+      }),
+    installAsset: installModelArchive,
+    onProgress: onDownloadProgress,
+    signal,
+  });
 }
 
 /**
@@ -468,12 +323,15 @@ async function loadModel(
   batchSize,
   modelCachePath,
   onDownloadProgress,
-  onModelAssetsReady
+  onModelAssetsReady,
+  signal
 ) {
   const modelDirectory = await ensureModelFiles(
     modelCachePath,
-    onDownloadProgress
+    onDownloadProgress,
+    signal
   );
+  if (modelLoadAbortController?.signal === signal) modelLoadAbortController = null;
   onModelAssetsReady(modelDirectory);
   if (IS_APPLE_SILICON) {
     const coreMLModelDirectory = path.join(modelDirectory, "model_fp16.mlmodelc");
@@ -524,6 +382,10 @@ onmessage = async (e) => {
   let response;
   try {
     switch (modelRequest) {
+      case "cancel-model-download": {
+        modelLoadAbortController?.abort();
+        break;
+      }
       case 'terminate': {
         cancelled = true;
         currentGeneration++;
@@ -552,23 +414,30 @@ onmessage = async (e) => {
           chunkLength = (usesCoreML ? 3 : data.windowSize) * sampleRate;
           ensureBuffers(true);
           numClasses = model === 'birdnet+' ? 11725 : 11560;
-          await loadModel(
-            model,
-            backend,
-            batchSize,
-            data.modelCachePath,
-            percent => postMessage({
-              message: "model-download-progress",
-              percent,
-              model: model === "birdnet+" ? "BirdNET+" : model,
-              worker,
-            }),
-            modelAssetsPath => postMessage({
-              message: "model-assets-ready",
-              modelAssetsPath,
-              worker,
-            })
-          );
+          const abortController = new AbortController();
+          modelLoadAbortController = abortController;
+          try {
+            await loadModel(
+              model,
+              backend,
+              batchSize,
+              data.modelCachePath,
+              percent => postMessage({
+                message: "model-download-progress",
+                percent,
+                model: model === "birdnet+" ? "BirdNET+" : model,
+                worker,
+              }),
+              modelAssetsPath => postMessage({
+                message: "model-assets-ready",
+                modelAssetsPath,
+                worker,
+              }),
+              abortController.signal
+            );
+          } finally {
+            if (modelLoadAbortController === abortController) modelLoadAbortController = null;
+          }
           DEBUG && console.log(
               `Using backend: ${backend}`,`Model received load instruction. Using batch size ${batchSize}`
             );
@@ -623,6 +492,10 @@ onmessage = async (e) => {
     }
   } catch (error) {
     if (modelRequest === "load") {
+      if (error.name === "AbortError") {
+        postMessage({ message: "model-download-cancelled", worker });
+        return;
+      }
       console.error("BirdNET model failed to load:", error);
       postMessage({ message: "model-error", error: { message: error.message }, worker });
     } else {

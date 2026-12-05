@@ -148,6 +148,10 @@ const GLOBAL_ACTIONS = {
       insertManualRecord({...HISTORY.pop(), undo: true});
   },
   Escape: () => {
+    if (MODEL_DOWNLOAD_ACTIVE) {
+      worker.postMessage({ action: "cancel-model-download" });
+      return;
+    }
     if (PREDICTING || STATE.training) {
       worker.postMessage({
         action: "abort",
@@ -386,6 +390,7 @@ window.modelReady = false;
 
 let PREDICTING = false,
   app_t0 = Date.now();
+let MODEL_DOWNLOAD_ACTIVE = false;
 
 
 
@@ -2849,6 +2854,23 @@ const setUpWorkerMessaging = () => {
           displayProgress(args.progress, text);
           break;
         }
+        case "model-download-state": {
+          MODEL_DOWNLOAD_ACTIVE = args.active;
+          if (!MODEL_DOWNLOAD_ACTIVE) displayProgress({ percent: 100, text: "" });
+          break;
+        }
+        case "model-download-cancelled": {
+          MODEL_DOWNLOAD_ACTIVE = false;
+          if (args.restoredModel && config.selectedModel !== args.restoredModel) {
+            config.selectedModel = args.restoredModel;
+            document.getElementById("model-to-use").value = args.restoredModel;
+            handleModelChange(args.restoredModel, false);
+            updatePrefs("config.json", config);
+          }
+          displayProgress({ percent: 100, text: "" });
+          generateToast({ message: "cancelled" });
+          break;
+        }
         case "current-file-week": {
           STATE.week = args.week;
           break;
@@ -3553,6 +3575,12 @@ window.addEventListener("resize", function () {
  * @param {KeyboardEvent} e - The keydown event.
  */
 function handleKeyDownDeBounce(e) {
+  if (e.key === "Escape" && MODEL_DOWNLOAD_ACTIVE) {
+    e.preventDefault();
+    e.stopPropagation();
+    handleKeyDown(e);
+    return;
+  }
   const el = e.target;
   if (['range','checkbox','radio','button','submit'].includes(el.type)) {
       e.stopPropagation();

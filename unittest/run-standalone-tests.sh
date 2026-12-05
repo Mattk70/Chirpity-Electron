@@ -59,6 +59,15 @@ else
     total_failed=$((total_failed + 1))
 fi
 
+echo -e "${CYAN}Running Model Cache Tests...${NC}"
+if node unittest/model-cache.test.js; then
+    echo -e "${GREEN}Model cache tests PASSED${NC}"
+    total_passed=$((total_passed + 1))
+else
+    echo -e "${RED}Model cache tests FAILED${NC}"
+    total_failed=$((total_failed + 1))
+fi
+
 echo ""
 echo "======================================"
 echo "Overall Test Suite Results"
