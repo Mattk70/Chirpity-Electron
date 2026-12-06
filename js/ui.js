@@ -9558,59 +9558,6 @@ async function updateModelOptions(customOnly){
   customOnly || (select.value = config.selectedModel)
 }
 
-/**
- * Checks GitHub for a newer release of the Intel Mac build and, if one exists, shows an in-app update alert.
- *
- * Performs the check at most once per day; when a newer release is detected it appends a warning alert to the
- * "updateAlert" element, records an analytics event, updates config.lastUpdateCheck, and persists the config.
- */
-
-function checkForIntelMacUpdates() {
-  // Do this at most daily
-  const latestCheck = Date.now();
-  const checkDue = latestCheck - config.lastUpdateCheck > 86_400_000;
-  if (checkDue) {
-    fetch(
-      "https://api.github.com/repos/Mattk70/Chirpity-Electron/releases/latest"
-    )
-      .then((response) => response.json())
-      .then((data) => {
-        const latestVersion = data.tag_name;
-        const latest = parseSemVer(latestVersion);
-        const current = parseSemVer(VERSION);
-
-        if (isNewVersion(latest, current)) {
-          const alertPlaceholder = document.getElementById("updateAlert");
-          const alert = (message, type) => {
-            const wrapper = document.createElement("div");
-            wrapper.innerHTML = [
-              `<div class="alert alert-${type} alert-dismissible" role="alert">`,
-              `   <div>${message}</div>`,
-              '   <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>',
-              "</div>",
-            ].join("");
-            alertPlaceholder.append(wrapper);
-          };
-          const link = `<a href="https://chirpity.net?fromVersion=${VERSION}" target="_blank">`;
-          const message = utils.interpolate(i18n.get(i18n.UpdateMessage), {
-            link: link,
-          });
-          alert(
-            `<svg class="bi flex-shrink-0 me-2" width="20" height="20" role="img" aria-label="Info:"><use xlink:href="#info-fill"/></svg>${message}`,
-            "warning"
-          );
-          trackEvent(
-            {uuid:config.UUID, event: "Update message", action: `From ${VERSION}`, name: `To: ${latestVersion}`, version: VERSION}
-          );
-        }
-        config.lastUpdateCheck = latestCheck;
-        updatePrefs("config.json", config);
-      })
-      .catch((error) => {
-        console.warn("Error checking for updates:", error);
-      });
-  }
-}
 
 // async function getIUCNStatus(sname = "Anser anser") {
 //   if (!Object.keys(STATE.IUCNcache).length) {
