@@ -671,34 +671,52 @@ function topKProbs(probs) {
     if (p4 < minVal) { minVal = p4; minPos = 4; }
   }
 
-  // Sort descending (only five values)
-  function swap(a, b) {
-    switch ((a << 3) | b) {
-      case 0b000001: if (p0 < p1) { [p0,p1]=[p1,p0]; [i0,i1]=[i1,i0]; } break;
-      case 0b000010: if (p0 < p2) { [p0,p2]=[p2,p0]; [i0,i2]=[i2,i0]; } break;
-      case 0b000011: if (p0 < p3) { [p0,p3]=[p3,p0]; [i0,i3]=[i3,i0]; } break;
-      case 0b000100: if (p0 < p4) { [p0,p4]=[p4,p0]; [i0,i4]=[i4,i0]; } break;
-      case 0b001010: if (p1 < p2) { [p1,p2]=[p2,p1]; [i1,i2]=[i2,i1]; } break;
-      case 0b001011: if (p1 < p3) { [p1,p3]=[p3,p1]; [i1,i3]=[i3,i1]; } break;
-      case 0b001100: if (p1 < p4) { [p1,p4]=[p4,p1]; [i1,i4]=[i4,i1]; } break;
-      case 0b010011: if (p2 < p3) { [p2,p3]=[p3,p2]; [i2,i3]=[i3,i2]; } break;
-      case 0b010100: if (p2 < p4) { [p2,p4]=[p4,p2]; [i2,i4]=[i4,i2]; } break;
-      case 0b011100: if (p3 < p4) { [p3,p4]=[p4,p3]; [i3,i4]=[i4,i3]; } break;
-    }
-  }
+    // Merge sort descending (only five values)
+  
 
-  // Bubble-sort network for 5 elements
-  swap(0,1); swap(0,2); swap(0,3); swap(0,4);
-  swap(1,2); swap(1,3); swap(1,4);
-  swap(2,3); swap(2,4);
-  swap(3,4);
-
-  return {
-    probs: [p0, p1, p2, p3, p4],
-    idx:   [i0, i1, i2, i3, i4]
-  };
+  const sorted = mergeSort(
+    [p0, p1, p2, p3, p4],
+    [i0, i1, i2, i3, i4]
+  );
+  return sorted;
 }
 
+function mergeSort(probs, idx) {
+    if (probs.length <= 1)
+      return { probs, idx };
+
+    const mid = Math.floor(probs.length / 2);
+
+    const left = mergeSort(probs.slice(0, mid), idx.slice(0, mid));
+    const right = mergeSort(probs.slice(mid), idx.slice(mid));
+
+    const sortedProbs = [];
+    const sortedIdx = [];
+
+    let i = 0, j = 0;
+
+    while (i < left.probs.length && j < right.probs.length) {
+      if (left.probs[i] >= right.probs[j]) {
+        sortedProbs.push(left.probs[i]);
+        sortedIdx.push(left.idx[i++]);
+      } else {
+        sortedProbs.push(right.probs[j]);
+        sortedIdx.push(right.idx[j++]);
+      }
+    }
+
+    while (i < left.probs.length) {
+      sortedProbs.push(left.probs[i]);
+      sortedIdx.push(left.idx[i++]);
+    }
+
+    while (j < right.probs.length) {
+      sortedProbs.push(right.probs[j]);
+      sortedIdx.push(right.idx[j++]);
+    }
+
+    return { probs: sortedProbs, idx: sortedIdx };
+  }
 /**
  * Normalize a numeric vector to unit L2 length in place.
  *
