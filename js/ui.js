@@ -9534,25 +9534,29 @@ document.addEventListener("filter-labels", (e) => {
  */
 async function updateModelOptions(customOnly){
   const dbModels = await utils.requestFromWorker(worker, "get-models");
+  const allModels = [...new Set([
+    ...Object.keys(config.models),
+    ...dbModels
+  ])];
   const formElement = customOnly ? 'custom-models' : 'model-to-use';
   const select = document.getElementById(formElement);
   // Update the model selector options
   select.replaceChildren();
   // Add options
-  const builtInModels = ['nocmig', 'chirpity', 'birdnet', 'birdnet+'];
-  const modelOptions = Object.fromEntries(
-    Object.entries(config.models).filter(([model]) =>
-      (builtInModels.includes(model) || dbModels.includes(model)) &&
-      (!customOnly || !builtInModels.includes(model))
-    )
+  const freeModels = ['nocmig', 'chirpity', 'birdnet'];
+  const modelOptions = allModels.filter(model =>
+    !customOnly || !freeModels.includes(model)
   );
-  // Add new options from the object
-  for (const [model, opt] of Object.entries(modelOptions)) {
-    if (model === 'birdnet3') continue;
+  // Add new options from the list
+  for (const model of modelOptions) {
+    if (model ==='user' || (model === 'birdnet3' && !customOnly)) continue;
+
     const option = document.createElement('option');
     option.value = model;
-    option.disabled = ['birdnet+'].includes(model) && !STATE.isMember; // Disable birdnet+ if not a member
-    option.textContent = opt.displayName;
+    option.disabled = !customOnly && !freeModels.includes(model) && !STATE.isMember;
+    // Get the display name from config.models where available
+    option.textContent = config.models[model]?.displayName ?? model;
+
     select.appendChild(option);
   }
   customOnly || (select.value = config.selectedModel)

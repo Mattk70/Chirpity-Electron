@@ -3436,7 +3436,7 @@ const ManageModels = {
         "import-location-select": "Model Location:",
         "model-location-placeholder": "Location of the custom model files",
         import: "Import Model",
-        "expunge-modal-label": "Remove Custom Model",
+        "expunge-modal-label": "Remove Model",
         "expunge-model": "Model",
         "expunge-warning": "N.B. This will remove the model and its associated species and records from the database.",
         expunge: "Remove Model"
@@ -3448,7 +3448,7 @@ const ManageModels = {
         "import-location-select": "Modelplacering:",
         "model-location-placeholder": "Placering af brugerdefinerede modelfiler",
         import: "Importer model",
-        "expunge-modal-label": "Fjern brugerdefineret model",
+        "expunge-modal-label": "Fjern model",
         "expunge-model": "Model",
         "expunge-warning": "Bemærk: Dette vil fjerne modellen og dens tilknyttede arter og optagelser fra databasen.",
         expunge: "Fjern model"
@@ -3460,7 +3460,7 @@ const ManageModels = {
         "import-location-select": "Modellort:",
         "model-location-placeholder": "Ort der benutzerdefinierten Modellsdateien",
         import: "Modell importieren",
-        "expunge-modal-label": "Benutzerdefiniertes Modell entfernen",
+        "expunge-modal-label": "Modell entfernen",
         "expunge-model": "Modell",
         "expunge-warning": "Hinweis: Dadurch wird das Modell und seine zugehörigen Arten und Aufzeichnungen aus der Datenbank entfernt.",
         expunge: "Modell entfernen"
@@ -3472,7 +3472,7 @@ const ManageModels = {
         "import-location-select": "Ubicación del Modelo:",
         "model-location-placeholder": "Ubicación de los archivos del modelo personalizado",
         import: "Importar Modelo",
-        "expunge-modal-label": "Eliminar Modelo Personalizado",
+        "expunge-modal-label": "Eliminar Modelo",
         "expunge-model": "Modelo",
         "expunge-warning": "N.B. Esto eliminará el modelo y sus especies y registros asociados de la base de datos.",
         expunge: "Eliminar Modelo"
@@ -3484,7 +3484,7 @@ const ManageModels = {
         "import-location-select": "Emplacement du Modèle :",
         "model-location-placeholder": "Emplacement des fichiers du modèle personnalisé",
         import: "Importer le Modèle",
-        "expunge-modal-label": "Supprimer le Modèle Personnalisé",
+        "expunge-modal-label": "Supprimer le Modèle",
         "expunge-model": "Modèle",
         "expunge-warning": "N.B. Cela supprimera le modèle ainsi que ses espèces et enregistrements associés de la base de données.",
         expunge: "Supprimer le Modèle"
@@ -3496,7 +3496,7 @@ const ManageModels = {
         "import-location-select": "モデルの場所：",
         "model-location-placeholder": "カスタムモデルファイルの場所",
         import: "モデルをインポート",
-        "expunge-modal-label": "カスタムモデルの削除",
+        "expunge-modal-label": "モデルの削除",
         "expunge-model": "モデル",
         "expunge-warning": "注意：これにより、モデルとその関連する種および記録がデータベースから削除されます。",
         expunge: "モデルを削除"
@@ -3508,7 +3508,7 @@ const ManageModels = {
         "import-location-select": "Model Locatie:",
         "model-location-placeholder": "Locatie van de aangepaste modelfiles",
         import: "Model Importeren",
-        "expunge-modal-label": "Verwijder Aangepast Model",
+        "expunge-modal-label": "Verwijder Model",
         "expunge-model": "Model",
         "expunge-warning": "N.B. Dit verwijdert het model en de bijbehorende soorten en records uit de database.",
         expunge: "Model Verwijderen"
@@ -3520,7 +3520,7 @@ const ManageModels = {
         "import-location-select": "Localização do Modelo:",
         "model-location-placeholder": "Localização dos arquivos do modelo personalizado",
         import: "Importar Modelo",
-        "expunge-modal-label": "Remover Modelo Personalizado",
+        "expunge-modal-label": "Remover Modelo",
         "expunge-model": "Modelo",
         "expunge-warning": "N.B. Isso removerá o modelo e suas espécies e registros associados do banco de dados.",
         expunge: "Remover Modelo"
@@ -3532,7 +3532,7 @@ const ManageModels = {
         "import-location-select": "Местоположение Модели:",
         "model-location-placeholder": "Папка с пользовательскими файлами модели",
         import: "Импортировать Модель",
-        "expunge-modal-label": "Удалить Пользовательскую Модель",
+        "expunge-modal-label": "Удалить Модель",
         "expunge-model": "Модель",
         "expunge-warning": "Примечание. Это удалит модель и связанные с ней виды и записи из базы данных.",
         expunge: "Удалить Модель"
@@ -3544,7 +3544,7 @@ const ManageModels = {
         "import-location-select": "Modellens Plats:",
         "model-location-placeholder": "Plats för anpassade modelfiler",
         import: "Importera Modell",
-        "expunge-modal-label": "Ta bort Anpassad Modell",
+        "expunge-modal-label": "Ta bort Modell",
         "expunge-model": "Modell",
         "expunge-warning": "Obs. Detta kommer att ta bort modellen och dess associerade arter och poster från databasen.",
         expunge: "Ta bort Modell"
@@ -3556,7 +3556,7 @@ const ManageModels = {
         "import-location-select": "模型位置：",
         "model-location-placeholder": "自定义模型文件的路径",
         import: "导入模型",
-        "expunge-modal-label": "删除自定义模型",
+        "expunge-modal-label": "删除模型",
         "expunge-model": "模型",
         "expunge-warning": "注意：这将从数据库中删除模型及其相关的物种和记录。",
         expunge: "删除模型"
