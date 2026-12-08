@@ -56,7 +56,7 @@ let modelLoadAbortController;
  *
  * @param {string|URL} url - Initial request URL.
  * @param {number} [redirects=0] - Number of redirects already followed.
- * @param {Object<string, string>} [headers={}] - Request headers, preserved across redirects.
+ * @param {Object<string, string>} [headers={}] - Request headers, preserved only across same-host redirects.
  * @returns {Promise<import("node:http").IncomingMessage>} Successful HTTP response stream.
  * @throws {Error} If the request fails, returns a non-200 status, times out, or redirects to an untrusted host.
  */
@@ -78,12 +78,23 @@ function getReleaseResponse(url, redirects = 0, headers = {}, signal) {
           reject(new Error("BirdNET+ download redirected to an untrusted URL"));
           return;
         }
-        getReleaseResponse(redirectedUrl, redirects + 1, headers, signal).then(resolve, reject);
+        const redirectedHeaders = { ...headers };
+        if (redirectedUrl.hostname !== new URL(url).hostname) {
+          for (const header of Object.keys(redirectedHeaders)) {
+            if (header.toLowerCase() === "authorization") delete redirectedHeaders[header];
+          }
+        }
+        getReleaseResponse(redirectedUrl, redirects + 1, redirectedHeaders, signal).then(resolve, reject);
         return;
       }
       if (status !== 200) {
         response.resume();
-        reject(new Error(`BirdNET+ download failed (HTTP ${status})`));
+        const host = new URL(url).hostname;
+        const rateLimitMessage =
+          host === "api.github.com" && response.headers["x-ratelimit-remaining"] === "0"
+            ? "; GitHub API rate limit exceeded"
+            : "";
+        reject(new Error(`BirdNET+ download failed (HTTP ${status} from ${host}${rateLimitMessage})`));
         return;
       }
       resolve(response);
@@ -95,6 +106,17 @@ function getReleaseResponse(url, redirects = 0, headers = {}, signal) {
   });
 }
 
+function getReleaseApiHeaders() {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "Chirpity-Electron",
+  };
+  const token = process.env.GH_TOKEN;
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
 /**
  * Fetch the latest stable BirdNET+ release and select this platform's archive.
  *
@@ -104,11 +126,7 @@ function getReleaseResponse(url, redirects = 0, headers = {}, signal) {
  * @throws {Error} If GitHub cannot be reached or the latest release lacks a valid platform archive.
  */
 async function getLatestModelRelease(signal) {
-  const response = await getReleaseResponse(MODEL_RELEASES_URL, 0, {
-    Accept: "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "Chirpity-Electron",
-  }, signal);
+  const response = await getReleaseResponse(MODEL_RELEASES_URL, 0, getReleaseApiHeaders(), signal);
   const chunks = [];
   for await (const chunk of response) chunks.push(chunk);
 
@@ -222,11 +240,14 @@ function ensureBuffers(force) {
   }
 }
 
+function toTarPath(filePath) {
+  return process.platform === "win32" ? filePath.replace(/\\/g, "/") : filePath;
+}
 
 async function installModelArchive(_release, archivePath, extractedDirectory, signal) {
   const { stdout: archiveEntries } = await execFileAsync(
     "tar",
-    ["-tzf", archivePath],
+    ["-tzf", toTarPath(archivePath)],
     { maxBuffer: 10 * 1024 * 1024, signal }
   );
   const entries = archiveEntries.split(/\r?\n/).filter(Boolean);
@@ -243,7 +264,7 @@ async function installModelArchive(_release, archivePath, extractedDirectory, si
   const hasUniqueEntries = new Set(normalizedEntries).size === normalizedEntries.length;
   const { stdout: archiveDetails } = await execFileAsync(
     "tar",
-    ["-tvzf", archivePath],
+    ["-tvzf", toTarPath(archivePath)],
     { maxBuffer: 10 * 1024 * 1024, signal }
   );
   const safeEntryTypes = archiveDetails.split(/\r?\n/).filter(Boolean)
@@ -257,7 +278,11 @@ async function installModelArchive(_release, archivePath, extractedDirectory, si
   ) {
     throw new Error("The BirdNET+ release archive contains unexpected files");
   }
-  await execFileAsync("tar", ["-xzf", archivePath, "-C", extractedDirectory], { signal });
+  await execFileAsync(
+    "tar",
+    ["-xzf", toTarPath(archivePath), "-C", toTarPath(extractedDirectory)],
+    { signal }
+  );
   const extractedLabels = path.join(extractedDirectory, LABELS_FILENAME);
   if (
     !fs.statSync(extractedLabels).isFile() ||

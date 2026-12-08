@@ -949,6 +949,38 @@ test('allows root license text files but rejects unexpected archive paths', () =
   assert.equal(isAllowed('model_fp16.mlmodelc/Info.plist', true), true);
 });
 
+test('converts Windows paths to forward slashes for tar commands', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const start = modelContent.indexOf('function toTarPath(filePath)');
+  const end = modelContent.indexOf('\n\nasync function installModelArchive', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should normalize paths passed to tar');
+  const toTarPath = vm.runInNewContext(
+    `${modelContent.slice(start, end)}; toTarPath;`,
+    { process: { platform: 'win32' } }
+  );
+  assert.equal(
+    toTarPath('C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\birdnet-plus-onnx.tar.gz'),
+    'C:/Users/RUNNER~1/AppData/Local/Temp/birdnet-plus-onnx.tar.gz'
+  );
+});
+
+test('authenticates GitHub release metadata requests when GH_TOKEN is available', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const start = modelContent.indexOf('function getReleaseApiHeaders()');
+  const end = modelContent.indexOf('\n\n/**\n * Fetch the latest stable BirdNET+ release', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should build release API headers');
+  const source = `${modelContent.slice(start, end)}; getReleaseApiHeaders;`;
+  const getHeadersWithToken = vm.runInNewContext(source, {
+    process: { env: { GH_TOKEN: 'ci-test-token' } },
+  });
+  assert.equal(getHeadersWithToken().Authorization, 'Bearer ci-test-token');
+
+  const getHeadersWithoutToken = vm.runInNewContext(source, { process: { env: {} } });
+  assert.equal(getHeadersWithoutToken().Authorization, undefined);
+});
+
 test('custom-list confidence overrides can admit detections below five percent', () => {
   const source = workerContent.replace(/\r\n/g, '\n');
   const updateStart = source.indexOf('function updateDetectionState({');

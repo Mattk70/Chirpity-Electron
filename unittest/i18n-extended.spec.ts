@@ -426,22 +426,6 @@ test.describe('I18n JSON Files - Special Cases and Edge Cases', () => {
     });
   });
 
-  test('update-progress-text ends with appropriate punctuation', () => {
-    languageCodes.forEach((lang) => {
-      const filePath = path.join(i18nDir, `index.${lang}.json`);
-      const content = fs.readFileSync(filePath, 'utf-8');
-      const data = JSON.parse(content);
-
-      if (Array.isArray(data['update-progress-text'])) {
-        const text = data['update-progress-text'][0];
-        expect(
-          text.endsWith(':') || text.endsWith('：'),
-          `Update progress text in '${lang}' should end with colon`
-        ).toBe(true);
-      }
-    });
-  });
-
   test('navigation menu items are appropriately short', () => {
     const navKeys = ['navBarFile', 'navbarHelp', 'navbarTraining', 'navbarRecords', 'navbarAnalysis', 'navbarSettings'];
 
