@@ -77,7 +77,7 @@ test('Escape cancels the initial BirdNET+ model download', async ({ page }) => {
 
   await changeSettings(page, 'select', '#detections-heading', '#model-to-use', 'birdnet+');
   await expect(page.locator('#update-progress')).toContainText(
-    'Downloading BirdNET+ on first use',
+    'Downloading the latest BirdNET+ model',
     { timeout: 60_000 }
   );
   await page.keyboard.press('Escape');
