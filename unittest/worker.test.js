@@ -949,6 +949,73 @@ test('allows root license text files but rejects unexpected archive paths', () =
   assert.equal(isAllowed('model_fp16.mlmodelc/Info.plist', true), true);
 });
 
+test('custom-list confidence overrides can admit detections below five percent', () => {
+  const source = workerContent.replace(/\r\n/g, '\n');
+  const updateStart = source.indexOf('function updateDetectionState({');
+  const updateEnd = source.indexOf('\n\n// This because we need detection processing', updateStart);
+  assert.ok(updateStart >= 0 && updateEnd > updateStart, 'Worker should define detection updates');
+  const updateDetectionState = vm.runInNewContext(
+    `${source.slice(updateStart, updateEnd)}; updateDetectionState;`,
+    { STATE: { detectionState: {} } }
+  );
+  const customDetection = {
+    file: 'custom-list',
+    keysArray: [0],
+    speciesIDBatch: [[1]],
+    confidenceBatch: [[0.03]],
+    threshold: 450,
+    predictionLength: 3,
+    dropSingles: false,
+    isCustomList: true,
+    selection: false,
+    merge: false,
+  };
+  const detections = updateDetectionState(customDetection);
+  assert.equal(detections.length, 1);
+  assert.equal(detections[0].confidence, 30);
+  assert.equal(updateDetectionState({ ...customDetection, isCustomList: false }).length, 0);
+  assert.equal(
+    updateDetectionState({ ...customDetection, selection: true, threshold: 50 }).length,
+    0
+  );
+
+  updateDetectionState({ ...customDetection, file: 'merged-custom-list', merge: true });
+  const completedMerge = updateDetectionState({
+    ...customDetection,
+    file: 'merged-custom-list',
+    keysArray: [4],
+    speciesIDBatch: [[]],
+    confidenceBatch: [[]],
+    merge: true,
+  });
+  assert.equal(completedMerge.length, 1);
+  assert.equal(completedMerge[0].confidence, 30);
+
+  const allowedStart = source.indexOf('function allowedByList(result)');
+  const allowedEnd = source.indexOf('\n\nconst sendResult', allowedStart);
+  assert.ok(allowedStart >= 0 && allowedEnd > allowedStart, 'Worker should define custom-list filtering');
+  const allowedByList = vm.runInNewContext(
+    `${source.slice(allowedStart, allowedEnd)}; allowedByList;`,
+    {
+      STATE: {
+        detect: { confidence: 450 },
+        customLabelsMap: {
+          'Passer domesticus': [{ confidence: 20 }],
+        },
+      },
+    }
+  );
+  assert.equal(
+    allowedByList({
+      timestamp: 0,
+      cname: 'Passer domesticus',
+      score: detections[0].confidence,
+      modelID: 1,
+    }),
+    true
+  );
+});
+
 test('resolves the Core ML runner beside the packaged BirdNET+ module', () => {
   const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
   const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');

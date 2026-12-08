@@ -3870,7 +3870,7 @@ async function completeQueryBatch(file) {
 /**
  * Update in-memory detection merging state from a batch of model predictions and return any completed detections.
  *
- * When `merge` is true, the function updates STATE.detectionState[file] by extending or creating per-species open detections using the provided timestamps, species ids, and confidences; it closes and returns detections whose end time is passed by incoming timestamps (honoring `dropSingles` to omit single-frame detections). When `merge` is false, the function performs a fast pass that emits detections per timestamp without modifying STATE.detectionState (threshold is clamped to at most 150 in this path). In both modes confidences from `confidenceBatch` are scaled by 1000. If `isCustomList` is true, low-confidence entries are skipped rather than terminating the candidate list for that timestamp.
+ * When `merge` is true, the function updates STATE.detectionState[file] by extending or creating per-species open detections using the provided timestamps, species ids, and confidences; it closes and returns detections whose end time is passed by incoming timestamps (honoring `dropSingles` to omit single-frame detections). When `merge` is false, the function performs a fast pass that emits detections per timestamp without modifying STATE.detectionState (threshold is clamped to at most 150 in this path). In both modes confidences from `confidenceBatch` are scaled by 1000. Custom-list detections outside selection mode defer confidence filtering to the species-specific custom-list rules.
  *
  * @param {Object} params
  * @param {string} params.file - File key used to scope detection state.
@@ -3880,7 +3880,8 @@ async function completeQueryBatch(file) {
  * @param {number} params.threshold - Confidence threshold (same units as returned confidences after scaling to 0–1000); used to filter low-confidence predictions.
  * @param {number} params.predictionLength - Duration to assign to a single prediction frame; used to set detection `end = start + predictionLength`.
  * @param {boolean} params.dropSingles - If true, completed detections with count === 1 are omitted from returned results.
- * @param {boolean} params.isCustomList - If true, low-confidence entries are skipped rather than breaking out of per-frame candidate lists.
+ * @param {boolean} params.isCustomList - If true, defer confidence filtering to custom-list rules outside selection mode.
+ * @param {boolean|Object} params.selection - Truthy in selection mode, where the fixed confidence threshold is preserved.
  * @param {boolean} [params.merge=true] - If true, enable merge-mode which maintains and updates per-species open detections; if false, use the fast non-merging path.
  * @returns {Array<{species:number,start:number,end:number,confidence:number}>} An array of completed detection objects (species id, absolute start, end, and max confidence scaled to 0–1000). In merge mode this contains detections closed by the processed timestamps; in non-merge mode it contains detections emitted directly from the batch.
  */
@@ -3893,9 +3894,11 @@ function updateDetectionState({
   predictionLength,
   dropSingles,
   isCustomList,
+  selection,
   merge = true,
 }) {
   const completed = [];
+  if (isCustomList && !selection) threshold = 0;
 
   /*
   ----------------------------------
@@ -4152,6 +4155,7 @@ const parsePredictions = async (response) => {
       predictionLength,
       dropSingles: dropSingle,
       isCustomList,
+      selection,
       merge: mergeOverlap,
     });
   });
@@ -4330,7 +4334,7 @@ async function sendResultsToUI(detections, file, modelID, lat, lon, isCustomList
 
   for (const det of detections) {
     const { species, start, end, confidence } = det;
-    if (confidence < (selection ? 50 : threshold)) continue;
+    if (!isCustomList && confidence < (selection ? 50 : threshold)) continue;
     const [sname, cname] = modelLabels[species].split(getSplitChar());
     if (included.length && !included.includes(species + 1)) continue;
     const timestamp = metadata.fileStart + start * 1000;
