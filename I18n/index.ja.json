@@ -106,7 +106,7 @@
 "training-custom-models": ["カスタムモデルのトレーニング"],
 "database-file-management": ["アーカイブファイルを管理"],
 "update-progress-text": ["アップデートをダウンロード中："],
-"model-download-progress-text": ["初回使用時に${model}をダウンロードしています"],
+"model-download-progress-text": ["最新バージョンの${model}モデルをダウンロードしています"],
 
 "record-add": ["追加"],
 "record-dismiss": ["却下"],

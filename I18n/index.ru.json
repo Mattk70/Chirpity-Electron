@@ -109,7 +109,7 @@
     "training-custom-models": ["Обучение пользовательских моделей"],
     "database-file-management": ["Управление файлами архива"],
     "update-progress-text": ["Загрузка обновления:"],
-    "model-download-progress-text": ["Загрузка ${model} при первом использовании"],
+    "model-download-progress-text": ["Загружается последняя версия модели ${model}"],
     "record-add": ["Добавить"],
     "record-dismiss": ["Отклонить"],
     "help-modal-close": ["Закрыть"],
