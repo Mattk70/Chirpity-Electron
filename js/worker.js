@@ -483,7 +483,9 @@ async function handleMessage(e) {
                 restoredModel: restoreOptions.model,
               });
             } else {
-              generateAlert({message: `Model ${model} failed to load.`})
+              if (e.code !== "INSUFFICIENT_MODEL_DISK_SPACE") {
+                generateAlert({message: `Model ${model} failed to load.`});
+              }
               console.warn (`Model ${model} failed to load with ${backend} backend`, e.message || e)
             }
           }
@@ -4519,7 +4521,9 @@ async function parseMessage(e) {
       sendProgress("", 100);
       if (!SEEN_MODEL_READY) {
         SEEN_MODEL_READY = true;
-        const error = response.error || new Error("Unknown error");
+        const errorInfo = response.error || {};
+        const error = new Error(errorInfo.message || "Unknown error");
+        if (errorInfo.code) error.code = errorInfo.code;
         if (modelAssetsReject) {
           const reject = modelAssetsReject;
           modelAssetsResolve = null;
@@ -4533,7 +4537,9 @@ async function parseMessage(e) {
 
         generateAlert({
           type: "error",
-          message: error.message
+          message: error.code === "INSUFFICIENT_MODEL_DISK_SPACE"
+            ? "modelDownloadInsufficientSpace"
+            : error.message
         });
 
         UI.postMessage({

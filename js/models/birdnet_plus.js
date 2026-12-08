@@ -564,7 +564,11 @@ onmessage = async (e) => {
         return;
       }
       console.error("BirdNET model failed to load:", error);
-      postMessage({ message: "model-error", error: { message: error.message }, worker });
+      postMessage({
+        message: "model-error",
+        error: { message: error.message, code: error.code },
+        worker,
+      });
     } else {
       console.error(error);
     }

@@ -5,6 +5,8 @@ const { pipeline } = require("node:stream/promises");
 const { Transform } = require("node:stream");
 
 const DEFAULT_LOCK_TIMEOUT = 2 * 60 * 1000;
+const REQUIRED_DOWNLOAD_SPACE_MULTIPLIER = 2.5;
+const DISK_SPACE_RESERVE_BYTES = 64 * 1024 * 1024;
 const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function throwIfAborted(signal) {
@@ -67,6 +69,7 @@ function saveLatestTag(modelRoot, tag) {
   try {
     fs.writeFileSync(temporaryPath, JSON.stringify({ tag }), { flag: "wx" });
     fs.renameSync(temporaryPath, manifestPath);
+    return true;
   } catch (error) {
     try {
       fs.unlinkSync(temporaryPath);
@@ -76,6 +79,68 @@ function saveLatestTag(modelRoot, tag) {
       }
     }
     console.warn("Could not save latest model cache metadata:", error.message);
+    return false;
+  }
+}
+
+function removeOldModelCaches(modelRoot, currentTag) {
+  let entries;
+  try {
+    entries = fs.readdirSync(modelRoot, { withFileTypes: true });
+  } catch (error) {
+    console.warn("Could not list old model caches:", error.message);
+    return;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === currentTag || !TAG_PATTERN.test(entry.name)) {
+      continue;
+    }
+
+    const oldCacheDirectory = path.join(modelRoot, entry.name);
+    try {
+      fs.lstatSync(`${oldCacheDirectory}.lock`);
+      continue;
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        console.warn(`Could not check model cache lock for ${entry.name}:`, error.message);
+        continue;
+      }
+    }
+
+    try {
+      fs.rmSync(oldCacheDirectory, { recursive: true, force: true });
+    } catch (error) {
+      console.warn(`Could not remove old model cache ${entry.name}:`, error.message);
+    }
+  }
+}
+
+function assertSufficientDiskSpace(modelRoot, cacheName, release) {
+  let stats;
+  try {
+    stats = fs.statfsSync(modelRoot);
+  } catch (error) {
+    throw new Error(`Could not check free disk space for ${cacheName}: ${error.message}`, {
+      cause: error,
+    });
+  }
+
+  const availableBytes = stats.bavail * stats.bsize;
+  const requiredBytes = Math.ceil(
+    release.assetSize * REQUIRED_DOWNLOAD_SPACE_MULTIPLIER + DISK_SPACE_RESERVE_BYTES
+  );
+  if (!Number.isFinite(availableBytes) || availableBytes < 0) {
+    throw new Error(`Could not determine free disk space for ${cacheName}`);
+  }
+  if (availableBytes < requiredBytes) {
+    const formatMegabytes = bytes => `${Math.ceil(bytes / (1024 * 1024))} MB`;
+    const error = new Error(
+      `Not enough free disk space for ${cacheName}: ${formatMegabytes(availableBytes)} available, ` +
+      `approximately ${formatMegabytes(requiredBytes)} required`
+    );
+    error.code = "INSUFFICIENT_MODEL_DISK_SPACE";
+    throw error;
   }
 }
 
@@ -156,7 +221,7 @@ async function downloadReleaseAsset({
 }
 
 /**
- * Resolve and install a versioned model cache, allowing model-specific release and archive handling.
+ * Resolve and install a versioned model cache, removing obsolete versions after an update commits.
  *
  * @param {object} options - Cache configuration and model-specific callbacks.
  * @param {string} options.modelCachePath - Parent directory for model caches.
@@ -169,6 +234,7 @@ async function downloadReleaseAsset({
  * @param {number} [options.lockTimeout] - Time after which a stale download lock may be removed.
  * @param {AbortSignal} [options.signal] - Cancels lookup, lock waiting, download, and installation.
  * @returns {Promise<string>} Path to the ready, versioned model directory.
+ * @throws {Error} If free disk space cannot be checked or is insufficient for the download and installation.
  */
 async function ensureModelCache({
   modelCachePath,
@@ -229,7 +295,9 @@ async function ensureModelCache({
   }
 
   if (isCacheReady(cacheDirectory)) {
-    saveLatestTag(modelRoot, release.tag);
+    if (saveLatestTag(modelRoot, release.tag)) {
+      removeOldModelCaches(modelRoot, release.tag);
+    }
     return cacheDirectory;
   }
 
@@ -274,9 +342,10 @@ async function ensureModelCache({
   }, 30_000);
   let stagingDirectory;
   try {
-    stagingDirectory = fs.mkdtempSync(path.join(path.dirname(cacheDirectory), ".model-cache-"));
     throwIfAborted(signal);
     if (isCacheReady(cacheDirectory)) return cacheDirectory;
+    assertSufficientDiskSpace(modelRoot, cacheName, release);
+    stagingDirectory = fs.mkdtempSync(path.join(path.dirname(cacheDirectory), ".model-cache-"));
     const archivePath = path.join(stagingDirectory, release.assetName);
     await downloadAsset(release, archivePath, onProgress, signal);
     throwIfAborted(signal);
@@ -290,7 +359,9 @@ async function ensureModelCache({
 
     fs.rmSync(cacheDirectory, { recursive: true, force: true });
     fs.renameSync(extractedDirectory, cacheDirectory);
-    saveLatestTag(modelRoot, release.tag);
+    if (saveLatestTag(modelRoot, release.tag)) {
+      removeOldModelCaches(modelRoot, release.tag);
+    }
     return cacheDirectory;
   } finally {
     clearInterval(lockHeartbeat);

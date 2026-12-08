@@ -29,6 +29,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "There is no record of <b>${sname}</b> on the IUCN Red List.",
         membershipExpiry: "Your membership is due to expire in ${expiresIn} days, you can visit <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>the membership page</a> to renew",
         modelPathNotFound: "The model path specified (${modelPath}) could not be found. Reverting to BirdNET model.",
+        modelDownloadInsufficientSpace: "There isn't enough free space on the drive to download and install the model. Free up space and try again.",
         badLocationUpdate: "There is an existing location at this latitude and longitude.",
         corruptFile: "<b>Corrupt file(s) encountered:</b> ${files}",
         noLoad: 'The ${model} model has not loaded.',
@@ -103,6 +104,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "Der er ingen registrering af <b>${sname}</b> på IUCN's rødliste.",
         membershipExpiry: "Dit medlemskab udløber om ${expiresIn} dage, du kan besøge <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>medlemskabsiden</a> for at forny",
         modelPathNotFound: "Den angivne modelsti (${modelPath}) blev ikke fundet. Skifter tilbage til BirdNET-modellen.",
+        modelDownloadInsufficientSpace: "Der er ikke nok ledig plads på drevet til at downloade og installere modellen. Frigør plads, og prøv igen.",
         badLocationUpdate: "Der findes allerede en placering på denne bredde- og længdegrad.",
 
         corruptFile: "<b><b>Der blev fundet beskadigede fil(er):</b></b> ${files}",
@@ -178,6 +180,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "Es gibt keinen Eintrag für <b>${sname}</b> auf der Roten Liste der IUCN.",
         membershipExpiry: "Ihre Mitgliedschaft läuft in ${expiresIn} Tagen ab, Sie können die <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>Mitgliedsseite</a> besuchen, um sie zu verlängern",
         modelPathNotFound: "Der angegebene Modellpfad (${modelPath}) wurde nicht gefunden. Es wird auf das BirdNET-Modell zurückgegriffen.",
+        modelDownloadInsufficientSpace: "Auf dem Laufwerk ist nicht genügend Speicherplatz vorhanden, um das Modell herunterzuladen und zu installieren. Geben Sie Speicherplatz frei und versuchen Sie es erneut.",
         badLocationUpdate: "An diesem Breitengrad und Längengrad existiert bereits ein Standort.",
 
         corruptFile: "<b>Beschädigte Datei(en) gefunden:</b> ${files}",
@@ -253,6 +256,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "No hay registro de <b>${sname}</b> en la Lista Roja de la UICN.",
         membershipExpiry: "Su membresía vencerá en ${expiresIn} días, puede visitar <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>la página de membresía</a> para renovarla",
         modelPathNotFound: "La ruta del modelo especificada (${modelPath}) no se pudo encontrar. Volviendo al modelo BirdNET.",
+        modelDownloadInsufficientSpace: "No hay suficiente espacio libre en el disco para descargar e instalar el modelo. Libere espacio e inténtelo de nuevo.",
         badLocationUpdate: "Ya existe una ubicación en esta latitud y longitud.",
 
         corruptFile: "<b>Se encontraron archivos corruptos:</b> ${files}",
@@ -328,6 +332,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "Il n'y a aucun enregistrement de <b>${sname}</b> sur la Liste Rouge de l'UICN.",
         membershipExpiry: "Votre abonnement expire dans ${expiresIn} jours, vous pouvez visiter <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>la page d'abonnement</a> pour le renouveler",
         modelPathNotFound: "Le chemin du modèle spécifié (${modelPath}) est introuvable. Retour au modèle BirdNET.",
+        modelDownloadInsufficientSpace: "Espace disque insuffisant pour télécharger et installer le modèle. Libérez de l’espace et réessayez.",
         badLocationUpdate: "Il existe déjà un emplacement à cette latitude et longitude.",
 
         corruptFile: "<b>Fichier(s) corrompu(s) détecté(s):</b> ${files}",
@@ -404,6 +409,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "IUCNレッドリストに<b>${sname}</b>の記録がありません。",
         membershipExpiry: "会員期限が${expiresIn}日後に迫っています。<a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>会員ページ</a>にアクセスして更新してください",
         modelPathNotFound: "指定されたモデルパス (${modelPath}) が見つかりません。BirdNETモデルに戻します。",
+        modelDownloadInsufficientSpace: "モデルをダウンロードしてインストールするための空き容量が不足しています。ドライブの空き容量を増やして、もう一度お試しください。",
         badLocationUpdate: "この緯度と経度には既に位置が存在します。",
 
         corruptFile: "<b>破損したファイルが見つかりました:</b> ${files}",
@@ -478,6 +484,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "Er is geen record van <b>${sname}</b> op de IUCN Rode Lijst.",
         membershipExpiry: "Je lidmaatschap verloopt over ${expiresIn} dagen, je kunt de <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>lidmaatschaps pagina</a> bezoeken om het te verlengen",
         modelPathNotFound: "Het opgegeven modelpad (${modelPath}) is niet gevonden. Terugschakelen naar het BirdNET-model.",
+        modelDownloadInsufficientSpace: "Er is onvoldoende vrije schijfruimte om het model te downloaden en te installeren. Maak ruimte vrij en probeer het opnieuw.",
         badLocationUpdate: "Er is al een locatie op deze breedte- en lengtegraad.",
 
         corruptFile: "<b>Beschadigde bestand(en) aangetroffen:</b> ${files}",
@@ -555,6 +562,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "Não há registro de <b>${sname}</b> na Lista Vermelha da IUCN.",
         membershipExpiry: "Sua adesão vai expirar em ${expiresIn} dias, você pode visitar <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>a página de adesão</a> para renová-la",
         modelPathNotFound: "O caminho do modelo especificado (${modelPath}) não foi encontrado. Revertendo para o modelo BirdNET.",
+        modelDownloadInsufficientSpace: "Não há espaço livre suficiente no disco para baixar e instalar o modelo. Libere espaço e tente novamente.",
         badLocationUpdate: "Já existe uma localização nesta latitude e longitude.",
 
         corruptFile: "<b>Ficheiro(s) corrompido(s) encontrado(s):</b> ${files}",
@@ -633,6 +641,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "Нет записи о <b>${sname}</b> в Красном списке IUCH.",
         membershipExpiry: "Ваша подписка истекает через ${expiresIn} дней, вы можете посетить <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>страницу подписки</a>, чтобы продлить её",
         modelPathNotFound: "Указанный путь к модели (${modelPath}) не найден. Возврат к модели BirdNET.",
+        modelDownloadInsufficientSpace: "Недостаточно свободного места на диске для загрузки и установки модели. Освободите место и повторите попытку.",
         badLocationUpdate: "На этой широте и долготе уже существует местоположение.",
 
         corruptFile: "<b>Обнаружены повреждённые файлы:</b> ${files}",
@@ -710,6 +719,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "Det finns ingen post om <b>${sname}</b> i IUCN Röda listan.",
         membershipExpiry: "Ditt medlemskap löper ut om ${expiresIn} dagar, du kan besöka <a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>medlemssidan</a> för att förnya",
         modelPathNotFound: "Den angivna modellsökvägen (${modelPath}) kunde inte hittas. Återgår till BirdNET-modellen.",
+        modelDownloadInsufficientSpace: "Det finns inte tillräckligt med ledigt diskutrymme för att ladda ner och installera modellen. Frigör utrymme och försök igen.",
         badLocationUpdate: "Det finns redan en plats på denna latitud och longitud.",
 
         corruptFile: "<b>Skadade fil(er) påträffades:</b> ${files}",
@@ -787,6 +797,7 @@ const Toasts = { // UI.js
         noIUCNRecord: "在 IUCN 红色名录中没有关于 <b>${sname}</b> 的记录。",
         membershipExpiry: "您的会员资格将在${expiresIn}天后到期，您可以访问<a href='https://buymeacoffee.com/matthew_kirkland' target='_blank'>会员页面</a>进行续订",
         modelPathNotFound: "指定的模型路径 (${modelPath}) 未找到。正在恢复为 BirdNET 模型。",
+        modelDownloadInsufficientSpace: "磁盘可用空间不足，无法下载并安装模型。请释放磁盘空间后重试。",
         badLocationUpdate: "此纬度和经度上已存在一个位置。",
 
         corruptFile: "<b>发现损坏的文件:</b> ${files}",

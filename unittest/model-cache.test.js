@@ -63,6 +63,102 @@ async function testDownloadsAndInstallsVersionedRelease() {
   }
 }
 
+async function testRemovesOldCachesAfterSuccessfulUpdate() {
+  const root = createTempDirectory();
+  const modelRoot = path.join(root, 'example-model');
+  const oldCache = path.join(modelRoot, 'v1.2.2');
+  const lockedCache = path.join(modelRoot, 'v1.2.1');
+  fs.mkdirSync(modelRoot, { recursive: true });
+  writeReadyModel(oldCache);
+  writeReadyModel(lockedCache);
+  fs.writeFileSync(`${lockedCache}.lock`, 'active install');
+  try {
+    const updatedCache = await ensureModelCache({
+      modelCachePath: root,
+      cacheName: 'example-model',
+      getLatestRelease: async () => release,
+      isCacheReady: isReady,
+      downloadAsset: async (_release, archivePath) => fs.writeFileSync(archivePath, 'archive'),
+      installAsset: async (_release, _archivePath, extractedDirectory) => {
+        writeReadyModel(extractedDirectory);
+      },
+    });
+
+    assert.equal(updatedCache, path.join(modelRoot, release.tag));
+    assert.equal(fs.existsSync(oldCache), false);
+    assert.equal(fs.existsSync(lockedCache), true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(modelRoot, 'latest.json'), 'utf8')).tag, release.tag);
+
+    fs.unlinkSync(`${lockedCache}.lock`);
+    await ensureModelCache({
+      modelCachePath: root,
+      cacheName: 'example-model',
+      getLatestRelease: async () => release,
+      isCacheReady: isReady,
+      downloadAsset: async () => assert.fail('cached current release should not be downloaded'),
+      installAsset: async () => assert.fail('cached current release should not be reinstalled'),
+    });
+    assert.equal(fs.existsSync(lockedCache), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function testPreservesOldCacheWhenUpdateFails() {
+  const root = createTempDirectory();
+  const modelRoot = path.join(root, 'example-model');
+  const oldCache = path.join(modelRoot, 'v1.2.2');
+  fs.mkdirSync(modelRoot, { recursive: true });
+  writeReadyModel(oldCache);
+  fs.writeFileSync(path.join(modelRoot, 'latest.json'), JSON.stringify({ tag: 'v1.2.2' }));
+  try {
+    await assert.rejects(
+      ensureModelCache({
+        modelCachePath: root,
+        cacheName: 'example-model',
+        getLatestRelease: async () => release,
+        isCacheReady: isReady,
+        downloadAsset: async (_release, archivePath) => fs.writeFileSync(archivePath, 'archive'),
+        installAsset: async () => {
+          throw new Error('installation failed');
+        },
+      }),
+      /installation failed/
+    );
+    assert.equal(isReady(oldCache), true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(modelRoot, 'latest.json'), 'utf8')).tag, 'v1.2.2');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function testChecksDiskSpaceBeforeDownloading() {
+  const root = createTempDirectory();
+  const originalStatfsSync = fs.statfsSync;
+  let downloaded = false;
+  fs.statfsSync = () => ({ bavail: 1, bsize: 1 });
+  try {
+    await assert.rejects(
+      ensureModelCache({
+        modelCachePath: root,
+        cacheName: 'example-model',
+        getLatestRelease: async () => release,
+        isCacheReady: isReady,
+        downloadAsset: async () => {
+          downloaded = true;
+        },
+        installAsset: async () => assert.fail('must not install without sufficient disk space'),
+      }),
+      { code: 'INSUFFICIENT_MODEL_DISK_SPACE' }
+    );
+    assert.equal(downloaded, false);
+    assert.deepEqual(fs.readdirSync(path.join(root, 'example-model')), []);
+  } finally {
+    fs.statfsSync = originalStatfsSync;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function testUsesManifestCacheWhenReleaseLookupFails() {
   const root = createTempDirectory();
   const modelRoot = path.join(root, 'example-model');
@@ -256,6 +352,9 @@ async function testNormalizesAbortedRequestErrors() {
 async function run() {
   const tests = [
     ['downloads and installs a versioned release', testDownloadsAndInstallsVersionedRelease],
+    ['removes old caches after a successful update', testRemovesOldCachesAfterSuccessfulUpdate],
+    ['preserves old caches when an update fails', testPreservesOldCacheWhenUpdateFails],
+    ['checks disk space before downloading', testChecksDiskSpaceBeforeDownloading],
     ['uses the manifest cache when release lookup fails', testUsesManifestCacheWhenReleaseLookupFails],
     ['rejects an unsafe release tag', testRejectsUnsafeReleaseTag],
     ['does not commit an incomplete install', testDoesNotCommitIncompleteInstall],

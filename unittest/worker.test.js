@@ -1096,6 +1096,35 @@ test('uses the Node tar package as a direct runtime dependency', () => {
   assert.ok(packageJson.dependencies.tar, 'tar should be declared as a runtime dependency');
 });
 
+test('localizes insufficient model disk space in every supported toast locale', () => {
+  const i18nPath = path.join(process.cwd(), 'js', 'utils', 'i18n.js');
+  const i18nContent = fs.readFileSync(i18nPath, 'utf8');
+  const end = i18nContent.indexOf('\nconst Files =');
+  assert.ok(end > 0, 'i18n should define its toast translations');
+  const Toasts = vm.runInNewContext(`${i18nContent.slice(0, end)}; Toasts;`);
+  const locales = ['en', 'da', 'de', 'es', 'fr', 'ja', 'nl', 'pt', 'ru', 'sv', 'zh'];
+  for (const locale of locales) {
+    assert.ok(
+      Toasts[locale]?.modelDownloadInsufficientSpace,
+      `${locale} should define the insufficient model disk-space toast`
+    );
+  }
+});
+
+test('routes model disk-space errors to one localized toast', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf8');
+  assert.match(
+    modelContent,
+    /error:\s*\{\s*message:\s*error\.message,\s*code:\s*error\.code/
+  );
+  assert.match(
+    workerContent,
+    /error\.code === "INSUFFICIENT_MODEL_DISK_SPACE"\s*\?\s*"modelDownloadInsufficientSpace"/
+  );
+  assert.match(workerContent, /e\.code !== "INSUFFICIENT_MODEL_DISK_SPACE"/);
+});
+
 test('authenticates GitHub release metadata requests when GH_TOKEN is available', () => {
   const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
   const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
