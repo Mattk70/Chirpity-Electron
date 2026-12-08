@@ -167,23 +167,45 @@ async function getLatestModelRelease(signal) {
 function isModelCacheReady(cacheDirectory) {
   const modelFile = path.join(cacheDirectory, ONNX_FILENAME);
   const labelsFile = path.join(cacheDirectory, LABELS_FILENAME);
-  const helperFile = path.join(cacheDirectory, "coreml-runner");
   const coreMLModelPath = path.join(cacheDirectory, "model_fp16.mlmodelc");
   try {
     if (!fs.statSync(labelsFile).isFile() || fs.statSync(labelsFile).size === 0) {
       return false;
     }
     if (IS_APPLE_SILICON) {
-      if (!fs.statSync(helperFile).isFile() || !fs.statSync(coreMLModelPath).isDirectory()) {
+      if (!fs.statSync(coreMLModelPath).isDirectory()) {
         return false;
       }
-      fs.accessSync(helperFile, fs.constants.X_OK);
       return fs.readdirSync(coreMLModelPath).length > 0;
     }
     return fs.statSync(modelFile).isFile() && fs.statSync(modelFile).size > 0;
   } catch (error) {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
     throw error;
+  }
+}
+
+function getBundledCoreMLRunnerPath() {
+  const modelDirectory = __dirname.replace(/app\.asar(?=\/)/, "app.asar.unpacked");
+  return path.join(modelDirectory, "coreml-runner");
+}
+
+function assertBundledCoreMLRunner() {
+  const helperPath = getBundledCoreMLRunnerPath();
+  let helper;
+  try {
+    helper = fs.statSync(helperPath);
+    fs.accessSync(helperPath, fs.constants.X_OK);
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "EACCES") {
+      throw new Error(`The bundled Core ML runner is missing or not executable: ${helperPath}`, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+  if (!helper.isFile() || helper.size === 0) {
+    throw new Error(`The bundled Core ML runner is invalid: ${helperPath}`);
   }
 }
 
@@ -211,27 +233,9 @@ async function installModelArchive(_release, archivePath, extractedDirectory, si
   const normalizedEntries = entries.map(entry =>
     path.posix.normalize(entry.replace(/\/$/, ""))
   );
-  const safeEntries = entries.every(entry => {
-    const relativeEntry = entry.replace(/\/$/, "");
-    const segments = relativeEntry.split("/");
-    const normalized = path.posix.normalize(relativeEntry);
-    if (
-      !relativeEntry ||
-      path.posix.isAbsolute(entry) ||
-      segments.some(segment => segment === "..")
-    ) {
-      return false;
-    }
-    if (normalized === LABELS_FILENAME) return true;
-    if (IS_APPLE_SILICON) {
-      return normalized === "coreml-runner" ||
-        normalized === "model_fp16.mlmodelc" ||
-        normalized.startsWith("model_fp16.mlmodelc/");
-    }
-    return normalized === ONNX_FILENAME;
-  });
+  const safeEntries = entries.every(entry => isAllowedModelArchiveEntry(entry));
   const requiredEntries = IS_APPLE_SILICON
-    ? ["coreml-runner", LABELS_FILENAME]
+    ? ["model_fp16.mlmodelc", LABELS_FILENAME]
     : [ONNX_FILENAME, LABELS_FILENAME];
   const hasRequiredEntries = requiredEntries.every(entry =>
     normalizedEntries.includes(entry)
@@ -262,12 +266,10 @@ async function installModelArchive(_release, archivePath, extractedDirectory, si
     throw new Error("The BirdNET+ release archive contains missing or empty labels");
   }
   if (IS_APPLE_SILICON) {
-    const extractedHelper = path.join(extractedDirectory, "coreml-runner");
     const extractedModel = path.join(extractedDirectory, "model_fp16.mlmodelc");
-    if (!fs.statSync(extractedHelper).isFile() || !fs.statSync(extractedModel).isDirectory()) {
+    if (!fs.statSync(extractedModel).isDirectory()) {
       throw new Error("The BirdNET+ Core ML release archive has an invalid layout");
     }
-    fs.accessSync(extractedHelper, fs.constants.X_OK);
     if (fs.readdirSync(extractedModel).length === 0) {
       throw new Error("The BirdNET+ Core ML release archive contains an empty model");
     }
@@ -279,6 +281,33 @@ async function installModelArchive(_release, archivePath, extractedDirectory, si
   }
 }
 
+function isAllowedModelArchiveEntry(entry, isAppleSilicon = IS_APPLE_SILICON) {
+  const relativeEntry = entry.replace(/\/$/, "");
+  const segments = relativeEntry.split("/");
+  const normalized = path.posix.normalize(relativeEntry);
+  if (
+    !relativeEntry ||
+    path.posix.isAbsolute(entry) ||
+    entry.includes("\\") ||
+    segments.some(segment => segment === "..")
+  ) {
+    return false;
+  }
+  if (normalized === LABELS_FILENAME) return true;
+  if (
+    !entry.endsWith("/") &&
+    path.posix.dirname(normalized) === "." &&
+    path.posix.extname(normalized).toLowerCase() === ".txt"
+  ) {
+    return true;
+  }
+  if (isAppleSilicon) {
+    return normalized === "model_fp16.mlmodelc" ||
+      normalized.startsWith("model_fp16.mlmodelc/");
+  }
+  return normalized === ONNX_FILENAME;
+}
+
 /**
  * Get the verified BirdNET+ model directory, downloading the current release if needed.
  *
@@ -287,6 +316,7 @@ async function installModelArchive(_release, archivePath, extractedDirectory, si
  * @returns {Promise<string>} Path to the cached model directory.
  */
 function ensureModelFiles(modelCachePath, onDownloadProgress = () => {}, signal) {
+  if (IS_APPLE_SILICON) assertBundledCoreMLRunner();
   return ensureModelCache({
     modelCachePath,
     cacheName: "birdnet-plus",
@@ -335,8 +365,7 @@ async function loadModel(
   onModelAssetsReady(modelDirectory);
   if (IS_APPLE_SILICON) {
     const coreMLModelDirectory = path.join(modelDirectory, "model_fp16.mlmodelc");
-    const helperPath = path.join(modelDirectory, "coreml-runner");
-    runner = new CoreMLRunner(helperPath, coreMLModelDirectory);
+    runner = new CoreMLRunner(getBundledCoreMLRunnerPath(), coreMLModelDirectory);
     cancelled = false;
     return;
   }

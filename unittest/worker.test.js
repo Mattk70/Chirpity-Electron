@@ -920,6 +920,128 @@ test('resolves BirdNET+ updates from the independent latest model release', () =
   );
 });
 
+test('allows root license text files but rejects unexpected archive paths', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8');
+  const start = modelContent.indexOf('function isAllowedModelArchiveEntry(');
+  const end = modelContent.indexOf('\n\n/**\n * Get the verified BirdNET+ model directory', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should define its archive entry allowlist');
+  const context = {
+    path,
+    IS_APPLE_SILICON: false,
+    LABELS_FILENAME: 'BirdNET+_V3.0_Global_12K_Labels.csv',
+    ONNX_FILENAME: 'model_fp16_gpu.onnx',
+  };
+  const isAllowed = vm.runInNewContext(
+    `${modelContent.slice(start, end)}; isAllowedModelArchiveEntry;`,
+    context
+  );
+  assert.equal(isAllowed('MODEL_LICENSE.txt'), true);
+  assert.equal(isAllowed('ACCEPTIBLE_USE.TXT'), true);
+  assert.equal(isAllowed('model_fp16_gpu.onnx'), true);
+  assert.equal(isAllowed('nested/LICENSE.txt'), false);
+  assert.equal(isAllowed('../LICENSE.txt'), false);
+  assert.equal(isAllowed('..\\LICENSE.txt'), false);
+  assert.equal(isAllowed('LICENSE.txt/'), false);
+  assert.equal(isAllowed('unexpected.bin'), false);
+  assert.equal(isAllowed('coreml-runner', true), false);
+  assert.equal(isAllowed('model_fp16.mlmodelc', true), true);
+  assert.equal(isAllowed('model_fp16.mlmodelc/Info.plist', true), true);
+});
+
+test('resolves the Core ML runner beside the packaged BirdNET+ module', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8');
+  const start = modelContent.indexOf('function getBundledCoreMLRunnerPath()');
+  const end = modelContent.indexOf('\n\nfunction assertBundledCoreMLRunner()', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should resolve its bundled Core ML runner');
+  const getRunnerPath = vm.runInNewContext(
+    `${modelContent.slice(start, end)}; getBundledCoreMLRunnerPath;`,
+    { __dirname: '/Applications/Chirpity.app/Contents/Resources/app.asar/js/models', path }
+  );
+  assert.equal(
+    getRunnerPath(),
+    '/Applications/Chirpity.app/Contents/Resources/app.asar.unpacked/js/models/coreml-runner'
+  );
+  const developmentRunnerPath = vm.runInNewContext(
+    `${modelContent.slice(start, end)}; getBundledCoreMLRunnerPath;`,
+    { __dirname: '/workspace/js/models', path }
+  );
+  assert.equal(developmentRunnerPath(), '/workspace/js/models/coreml-runner');
+});
+
+test('packages the Core ML runner only for darwin/arm64', async () => {
+  const { Arch } = require('builder-util');
+  const afterPack = require(path.join(process.cwd(), 'build', 'afterPack.js'));
+  const packageBuild = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).build;
+  assert.ok(packageBuild.asarUnpack.includes('js/models/coreml-runner'));
+  assert.equal(packageBuild.afterPack, './build/afterPack.js');
+  assert.equal(afterPack.shouldIncludeCoreMLRunner('darwin', Arch.arm64), true);
+  assert.equal(afterPack.shouldIncludeCoreMLRunner('darwin', Arch.x64), false);
+  assert.equal(afterPack.shouldIncludeCoreMLRunner('linux', Arch.arm64), false);
+
+  const temporaryDirectory = fs.mkdtempSync(path.join(require('os').tmpdir(), 'chirpity-after-pack-'));
+  const intelMacRunner = path.join(
+    temporaryDirectory,
+    'Chirpity-Intel.app',
+    'Contents',
+    'Resources',
+    'app.asar.unpacked',
+    'js',
+    'models',
+    'coreml-runner'
+  );
+  const nonAppleSiliconRunner = path.join(
+    temporaryDirectory,
+    'linux',
+    'resources',
+    'app.asar.unpacked',
+    'js',
+    'models',
+    'coreml-runner'
+  );
+  const appleSiliconRunner = path.join(
+    temporaryDirectory,
+    'Chirpity.app',
+    'Contents',
+    'Resources',
+    'app.asar.unpacked',
+    'js',
+    'models',
+    'coreml-runner'
+  );
+  try {
+    fs.mkdirSync(path.dirname(intelMacRunner), { recursive: true });
+    fs.writeFileSync(intelMacRunner, 'runner', { mode: 0o755 });
+    await afterPack({
+      appOutDir: path.join(temporaryDirectory, 'Chirpity-Intel.app'),
+      electronPlatformName: 'darwin',
+      arch: Arch.x64,
+    });
+    assert.equal(fs.existsSync(intelMacRunner), false);
+
+    fs.mkdirSync(path.dirname(nonAppleSiliconRunner), { recursive: true });
+    fs.writeFileSync(nonAppleSiliconRunner, 'runner', { mode: 0o755 });
+    await afterPack({
+      appOutDir: path.join(temporaryDirectory, 'linux'),
+      electronPlatformName: 'linux',
+      arch: Arch.x64,
+    });
+    assert.equal(fs.existsSync(nonAppleSiliconRunner), false);
+
+    fs.mkdirSync(path.dirname(appleSiliconRunner), { recursive: true });
+    fs.writeFileSync(appleSiliconRunner, 'runner', { mode: 0o755 });
+    await afterPack({
+      appOutDir: path.join(temporaryDirectory, 'Chirpity.app'),
+      electronPlatformName: 'darwin',
+      arch: Arch.arm64,
+    });
+    assert.equal(fs.existsSync(appleSiliconRunner), true);
+  } finally {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
 test('cancelling startup restores the bundled model instead of retrying BirdNET+', () => {
   const start = workerContent.indexOf('function getModelRestoreOptions(requestedOptions)');
   const end = workerContent.indexOf('\nipcRenderer.on("new-client"', start);

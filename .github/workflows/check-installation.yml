@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - 'master'
+      - 'birdnet3-removed'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

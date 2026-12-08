@@ -57,8 +57,13 @@ test('BirdNET+ analyse works and its versioned model cache is ready', async ({ p
   const modelDirectory = path.join(modelRoot, tag);
   expect(fs.statSync(path.join(modelDirectory, 'BirdNET+_V3.0_Global_12K_Labels.csv')).size).toBeGreaterThan(0);
   if (process.platform === 'darwin' && process.arch === 'arm64') {
-    expect(fs.statSync(path.join(modelDirectory, 'coreml-runner')).mode & 0o111).toBeGreaterThan(0);
+    expect(fs.existsSync(path.join(modelDirectory, 'coreml-runner'))).toBe(false);
     expect(fs.readdirSync(path.join(modelDirectory, 'model_fp16.mlmodelc')).length).toBeGreaterThan(0);
+    const appPath = await electronApp.evaluate(({ app }) => app.getAppPath());
+    const appDirectory = appPath.replace(/app\.asar$/, 'app.asar.unpacked');
+    expect(
+      fs.statSync(path.join(appDirectory, 'js', 'models', 'coreml-runner')).mode & 0o111
+    ).toBeGreaterThan(0);
   } else {
     expect(fs.statSync(path.join(modelDirectory, 'model_fp16_gpu.onnx')).size).toBeGreaterThan(0);
   }

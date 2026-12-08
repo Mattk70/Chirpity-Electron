@@ -53,9 +53,11 @@
     },
     "asarUnpack": [
       "BirdNET3/**/*.onnx",
+      "js/models/coreml-runner",
       "node_modules/@ffmpeg-installer/**/ffmpeg*",
       "node_modules/@ffprobe-installer/**/ffprobe*"
     ],
+    "afterPack": "./build/afterPack.js",
     "nsis": {
       "oneClick": false,
       "perMachine": true,
@@ -276,7 +278,7 @@
     "electron-builder": "^26.15.7",
     "electron-builder-squirrel-windows": "^26.15.7",
     "electron-playwright-helpers": "^1.7.1",
-    "esbuild": "^0.28.1",
+    "esbuild": "0.28.1",
     "jsdoc": "^4.0.4",
     "node-abi": "^4.31.0",
     "playwright": "^1.48.2"
@@ -300,14 +302,14 @@
     "fast-csv": "5.0.5",
     "fast-png": "^6.1.0",
     "fluent-ffmpeg": "^2.1.2",
-    "keytar": "^7.9.0",
+    "keytar": "7.9.0",
     "lodash.merge": "^4.6.2",
     "onnxruntime-node": "1.31.1",
     "p-limit": "3.1.0",
     "sqlite3": "6.0.1",
     "suncalc": "^1.9.0",
     "systeminformation": "^5.27.14",
-    "utimes": "^5.2.1",
+    "utimes": "5.2.1",
     "wavesurfer.js": "8.0.5"
   },
   "optionalDependencies": {

@@ -319,6 +319,11 @@ test.describe('package.json - Electron Builder Configuration', () => {
       'Should not bundle the BirdNET+ labels included in the downloaded model archive'
     ).toContain('!BirdNET3/BirdNET+_V3.0_Global_12K_Labels.csv');
   });
+
+  test('unpacks the Core ML runner and applies architecture-specific packaging', () => {
+    expect(packageData.build.asarUnpack).toContain('js/models/coreml-runner');
+    expect(packageData.build.afterPack).toBe('./build/afterPack.js');
+  });
 });
 
 test.describe('package.json - Repository Information', () => {
