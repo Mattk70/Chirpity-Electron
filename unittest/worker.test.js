@@ -11,6 +11,9 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
+const os = require('os');
+const { pipeline } = require('node:stream/promises');
+const tar = require('tar');
 
 // Colors for terminal output
 const colors = {
@@ -949,20 +952,148 @@ test('allows root license text files but rejects unexpected archive paths', () =
   assert.equal(isAllowed('model_fp16.mlmodelc/Info.plist', true), true);
 });
 
-test('converts Windows paths to forward slashes for tar commands', () => {
+test('extracts and validates BirdNET+ archives with the Node tar library', async () => {
   const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
   const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
-  const start = modelContent.indexOf('function toTarPath(filePath)');
-  const end = modelContent.indexOf('\n\nasync function installModelArchive', start);
-  assert.ok(start >= 0 && end > start, 'BirdNET+ should normalize paths passed to tar');
-  const toTarPath = vm.runInNewContext(
-    `${modelContent.slice(start, end)}; toTarPath;`,
-    { process: { platform: 'win32' } }
+  const installStart = modelContent.indexOf('async function installModelArchive(');
+  const allowStart = modelContent.indexOf('function isAllowedModelArchiveEntry(');
+  const allowEnd = modelContent.indexOf('\n\n/**\n * Get the verified BirdNET+ model directory', allowStart);
+  assert.ok(
+    installStart >= 0 && allowStart > installStart && allowEnd > allowStart,
+    'BirdNET+ should define archive extraction and validation'
   );
-  assert.equal(
-    toTarPath('C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\birdnet-plus-onnx.tar.gz'),
-    'C:/Users/RUNNER~1/AppData/Local/Temp/birdnet-plus-onnx.tar.gz'
-  );
+  const source = [
+    modelContent.slice(installStart, allowStart),
+    modelContent.slice(allowStart, allowEnd),
+    'installModelArchive;',
+  ].join('\n');
+  const installModelArchive = vm.runInNewContext(source, {
+    fs,
+    path,
+    pipeline,
+    tar,
+    IS_APPLE_SILICON: false,
+    LABELS_FILENAME: 'BirdNET+_V3.0_Global_12K_Labels.csv',
+    ONNX_FILENAME: 'model_fp16_gpu.onnx',
+  });
+  const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'birdnet-tar-test-'));
+  const sourceDirectory = path.join(tempDirectory, 'source');
+  const extractedDirectory = path.join(tempDirectory, 'extracted');
+  fs.mkdirSync(sourceDirectory);
+  fs.mkdirSync(extractedDirectory);
+  const archivePath = path.join(tempDirectory, 'model.tar.gz');
+  const requiredFiles = [
+    'model_fp16_gpu.onnx',
+    'BirdNET+_V3.0_Global_12K_Labels.csv',
+    'LICENSE.txt',
+  ];
+
+  try {
+    for (const file of requiredFiles) {
+      fs.writeFileSync(path.join(sourceDirectory, file), `${file} contents`);
+    }
+    await tar.create({ gzip: true, file: archivePath, cwd: sourceDirectory }, requiredFiles);
+    await installModelArchive({}, archivePath, extractedDirectory);
+    assert.equal(
+      fs.readFileSync(path.join(extractedDirectory, 'model_fp16_gpu.onnx'), 'utf8'),
+      'model_fp16_gpu.onnx contents'
+    );
+    assert.equal(
+      fs.readFileSync(path.join(extractedDirectory, 'LICENSE.txt'), 'utf8'),
+      'LICENSE.txt contents'
+    );
+
+    fs.rmSync(extractedDirectory, { recursive: true, force: true });
+    fs.mkdirSync(extractedDirectory);
+    const unsafeFile = 'unexpected.bin';
+    fs.writeFileSync(path.join(sourceDirectory, unsafeFile), 'should not be extracted');
+    await tar.create(
+      { gzip: true, file: archivePath, cwd: sourceDirectory },
+      [...requiredFiles, unsafeFile]
+    );
+    await assert.rejects(
+      installModelArchive({}, archivePath, extractedDirectory),
+      /archive contains unexpected files/
+    );
+    assert.equal(fs.existsSync(path.join(extractedDirectory, unsafeFile)), false);
+  } finally {
+    fs.rmSync(tempDirectory, { recursive: true, force: true });
+  }
+});
+
+test('skips AppleDouble sidecars while extracting Core ML model archives', async () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const installStart = modelContent.indexOf('async function installModelArchive(');
+  const allowStart = modelContent.indexOf('function isAllowedModelArchiveEntry(');
+  const allowEnd = modelContent.indexOf('\n\n/**\n * Get the verified BirdNET+ model directory', allowStart);
+  assert.ok(installStart >= 0 && allowStart > installStart && allowEnd > allowStart);
+  const installModelArchive = vm.runInNewContext([
+    modelContent.slice(installStart, allowStart),
+    modelContent.slice(allowStart, allowEnd),
+    'installModelArchive;',
+  ].join('\n'), {
+    fs,
+    path,
+    pipeline,
+    tar,
+    IS_APPLE_SILICON: true,
+    LABELS_FILENAME: 'BirdNET+_V3.0_Global_12K_Labels.csv',
+    ONNX_FILENAME: 'model_fp16_gpu.onnx',
+  });
+  const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'birdnet-coreml-tar-test-'));
+  const sourceDirectory = path.join(tempDirectory, 'source');
+  const modelDirectory = path.join(sourceDirectory, 'model_fp16.mlmodelc');
+  const extractedDirectory = path.join(tempDirectory, 'extracted');
+  fs.mkdirSync(modelDirectory, { recursive: true });
+  fs.mkdirSync(extractedDirectory);
+  const archivePath = path.join(tempDirectory, 'model.tar.gz');
+  const labelsFile = 'BirdNET+_V3.0_Global_12K_Labels.csv';
+  const licenseFiles = ['MODEL_LICENSE.txt', 'ACCEPTABLE_USE.txt'];
+
+  try {
+    fs.writeFileSync(path.join(sourceDirectory, labelsFile), 'labels');
+    fs.writeFileSync(path.join(sourceDirectory, `._${labelsFile}`), 'AppleDouble metadata');
+    fs.writeFileSync(path.join(sourceDirectory, '._model_fp16.mlmodelc'), 'AppleDouble metadata');
+    fs.writeFileSync(path.join(modelDirectory, 'weights'), 'model weights');
+    fs.writeFileSync(path.join(modelDirectory, '._weights'), 'AppleDouble metadata');
+    for (const file of licenseFiles) {
+      fs.writeFileSync(path.join(sourceDirectory, file), 'license');
+      fs.writeFileSync(path.join(sourceDirectory, `._${file}`), 'AppleDouble metadata');
+    }
+
+    await tar.create({
+      gzip: true,
+      file: archivePath,
+      cwd: sourceDirectory,
+    }, [
+      labelsFile,
+      `._${labelsFile}`,
+      '._model_fp16.mlmodelc',
+      ...licenseFiles.flatMap(file => [file, `._${file}`]),
+      'model_fp16.mlmodelc',
+    ]);
+    await installModelArchive({}, archivePath, extractedDirectory);
+
+    assert.equal(fs.readFileSync(path.join(extractedDirectory, labelsFile), 'utf8'), 'labels');
+    assert.equal(
+      fs.readFileSync(path.join(extractedDirectory, 'model_fp16.mlmodelc', 'weights'), 'utf8'),
+      'model weights'
+    );
+    assert.equal(fs.existsSync(path.join(extractedDirectory, `._${labelsFile}`)), false);
+    assert.equal(fs.existsSync(path.join(extractedDirectory, '._model_fp16.mlmodelc')), false);
+    assert.equal(
+      fs.existsSync(path.join(extractedDirectory, 'model_fp16.mlmodelc', '._weights')),
+      false
+    );
+  } finally {
+    fs.rmSync(tempDirectory, { recursive: true, force: true });
+  }
+});
+
+test('uses the Node tar package as a direct runtime dependency', () => {
+  const packageJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
+  assert.ok(packageJson.dependencies.tar, 'tar should be declared as a runtime dependency');
 });
 
 test('authenticates GitHub release metadata requests when GH_TOKEN is available', () => {

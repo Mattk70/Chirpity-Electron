@@ -20,10 +20,9 @@ try {
 const { CoreMLRunner } = require("./coreml-runner.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
-const { execFile } = require("node:child_process");
 const https = require("node:https");
-const { promisify } = require("node:util");
-const execFileAsync = promisify(execFile);
+const { pipeline } = require("node:stream/promises");
+const tar = require("tar");
 const { downloadReleaseAsset, ensureModelCache } = require("./model_cache");
 
 const MODEL_REPOSITORY = "Mattk70/Chirpity-models";
@@ -240,49 +239,55 @@ function ensureBuffers(force) {
   }
 }
 
-function toTarPath(filePath) {
-  return process.platform === "win32" ? filePath.replace(/\\/g, "/") : filePath;
-}
-
 async function installModelArchive(_release, archivePath, extractedDirectory, signal) {
-  const { stdout: archiveEntries } = await execFileAsync(
-    "tar",
-    ["-tzf", toTarPath(archivePath)],
-    { maxBuffer: 10 * 1024 * 1024, signal }
-  );
-  const entries = archiveEntries.split(/\r?\n/).filter(Boolean);
-  const normalizedEntries = entries.map(entry =>
-    path.posix.normalize(entry.replace(/\/$/, ""))
-  );
-  const safeEntries = entries.every(entry => isAllowedModelArchiveEntry(entry));
+  const entries = new Set();
+  let hasUnexpectedEntries = false;
+  const regularFileTypes = new Set(["File", "OldFile", "ContiguousFile", "SparseFile"]);
+  const extractor = tar.extract({
+    cwd: extractedDirectory,
+    gzip: true,
+    strict: true,
+    filter: (entryPath, entry) => {
+      const normalizedPath = path.posix.normalize(entryPath.replace(/\/$/, ""));
+      const safeType =
+        regularFileTypes.has(entry.type) ||
+        (IS_APPLE_SILICON && entry.type === "Directory");
+      if (entries.has(normalizedPath)) {
+        hasUnexpectedEntries = true;
+        return false;
+      }
+      if (isAppleDoubleMetadataEntry(entryPath)) {
+        if (!regularFileTypes.has(entry.type)) {
+          hasUnexpectedEntries = true;
+          return false;
+        }
+        entries.add(normalizedPath);
+        return false;
+      }
+      if (
+        !isAllowedModelArchiveEntry(entryPath) ||
+        !safeType
+      ) {
+        hasUnexpectedEntries = true;
+        return false;
+      }
+      entries.add(normalizedPath);
+      return true;
+    },
+  });
+  await pipeline(fs.createReadStream(archivePath), extractor, { signal });
+
   const requiredEntries = IS_APPLE_SILICON
     ? ["model_fp16.mlmodelc", LABELS_FILENAME]
     : [ONNX_FILENAME, LABELS_FILENAME];
-  const hasRequiredEntries = requiredEntries.every(entry =>
-    normalizedEntries.includes(entry)
-  );
-  const hasUniqueEntries = new Set(normalizedEntries).size === normalizedEntries.length;
-  const { stdout: archiveDetails } = await execFileAsync(
-    "tar",
-    ["-tvzf", toTarPath(archivePath)],
-    { maxBuffer: 10 * 1024 * 1024, signal }
-  );
-  const safeEntryTypes = archiveDetails.split(/\r?\n/).filter(Boolean)
-    .every(entry => entry[0] === "-" || (IS_APPLE_SILICON && entry[0] === "d"));
   if (
-    !entries.length ||
-    !safeEntries ||
-    !hasRequiredEntries ||
-    !hasUniqueEntries ||
-    !safeEntryTypes
+    hasUnexpectedEntries ||
+    entries.size === 0 ||
+    !requiredEntries.every(entry => entries.has(entry))
   ) {
     throw new Error("The BirdNET+ release archive contains unexpected files");
   }
-  await execFileAsync(
-    "tar",
-    ["-xzf", toTarPath(archivePath), "-C", toTarPath(extractedDirectory)],
-    { signal }
-  );
+
   const extractedLabels = path.join(extractedDirectory, LABELS_FILENAME);
   if (
     !fs.statSync(extractedLabels).isFile() ||
@@ -331,6 +336,14 @@ function isAllowedModelArchiveEntry(entry, isAppleSilicon = IS_APPLE_SILICON) {
       normalized.startsWith("model_fp16.mlmodelc/");
   }
   return normalized === ONNX_FILENAME;
+}
+
+function isAppleDoubleMetadataEntry(entry) {
+  const normalized = path.posix.normalize(entry.replace(/\/$/, ""));
+  const basename = path.posix.basename(normalized);
+  if (!basename.startsWith("._")) return false;
+  const pairedPath = path.posix.join(path.posix.dirname(normalized), basename.slice(2));
+  return isAllowedModelArchiveEntry(pairedPath);
 }
 
 /**
