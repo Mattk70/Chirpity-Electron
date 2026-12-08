@@ -6,15 +6,19 @@ function shouldIncludeCoreMLRunner(platform, arch) {
   return platform === "darwin" && arch === Arch.arm64;
 }
 
-function getRunnerPath(appOutDir, platform) {
+function getRunnerPath(appOutDir, platform, productFilename) {
   const resourcesDirectory = platform === "darwin"
-    ? path.join(appOutDir, "Contents", "Resources")
+    ? path.join(appOutDir, `${productFilename}.app`, "Contents", "Resources")
     : path.join(appOutDir, "resources");
   return path.join(resourcesDirectory, "app.asar.unpacked", "js", "models", "coreml-runner");
 }
 
 async function afterPack(context) {
-  const runnerPath = getRunnerPath(context.appOutDir, context.electronPlatformName);
+  const runnerPath = getRunnerPath(
+    context.appOutDir,
+    context.electronPlatformName,
+    context.packager.appInfo.productFilename
+  );
   if (!shouldIncludeCoreMLRunner(context.electronPlatformName, context.arch)) {
     await fs.rm(runnerPath, { force: true });
     return;

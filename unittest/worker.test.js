@@ -922,7 +922,7 @@ test('resolves BirdNET+ updates from the independent latest model release', () =
 
 test('allows root license text files but rejects unexpected archive paths', () => {
   const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
-  const modelContent = fs.readFileSync(modelPath, 'utf-8');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
   const start = modelContent.indexOf('function isAllowedModelArchiveEntry(');
   const end = modelContent.indexOf('\n\n/**\n * Get the verified BirdNET+ model directory', start);
   assert.ok(start >= 0 && end > start, 'BirdNET+ should define its archive entry allowlist');
@@ -951,7 +951,7 @@ test('allows root license text files but rejects unexpected archive paths', () =
 
 test('resolves the Core ML runner beside the packaged BirdNET+ module', () => {
   const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
-  const modelContent = fs.readFileSync(modelPath, 'utf-8');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
   const start = modelContent.indexOf('function getBundledCoreMLRunnerPath()');
   const end = modelContent.indexOf('\n\nfunction assertBundledCoreMLRunner()', start);
   assert.ok(start >= 0 && end > start, 'BirdNET+ should resolve its bundled Core ML runner');
@@ -983,7 +983,8 @@ test('packages the Core ML runner only for darwin/arm64', async () => {
   const temporaryDirectory = fs.mkdtempSync(path.join(require('os').tmpdir(), 'chirpity-after-pack-'));
   const intelMacRunner = path.join(
     temporaryDirectory,
-    'Chirpity-Intel.app',
+    'mac-x64',
+    'Chirpity.app',
     'Contents',
     'Resources',
     'app.asar.unpacked',
@@ -1002,6 +1003,7 @@ test('packages the Core ML runner only for darwin/arm64', async () => {
   );
   const appleSiliconRunner = path.join(
     temporaryDirectory,
+    'mac-arm64',
     'Chirpity.app',
     'Contents',
     'Resources',
@@ -1014,9 +1016,10 @@ test('packages the Core ML runner only for darwin/arm64', async () => {
     fs.mkdirSync(path.dirname(intelMacRunner), { recursive: true });
     fs.writeFileSync(intelMacRunner, 'runner', { mode: 0o755 });
     await afterPack({
-      appOutDir: path.join(temporaryDirectory, 'Chirpity-Intel.app'),
+      appOutDir: path.join(temporaryDirectory, 'mac-x64'),
       electronPlatformName: 'darwin',
       arch: Arch.x64,
+      packager: { appInfo: { productFilename: 'Chirpity' } },
     });
     assert.equal(fs.existsSync(intelMacRunner), false);
 
@@ -1026,15 +1029,17 @@ test('packages the Core ML runner only for darwin/arm64', async () => {
       appOutDir: path.join(temporaryDirectory, 'linux'),
       electronPlatformName: 'linux',
       arch: Arch.x64,
+      packager: { appInfo: { productFilename: 'Chirpity' } },
     });
     assert.equal(fs.existsSync(nonAppleSiliconRunner), false);
 
     fs.mkdirSync(path.dirname(appleSiliconRunner), { recursive: true });
     fs.writeFileSync(appleSiliconRunner, 'runner', { mode: 0o755 });
     await afterPack({
-      appOutDir: path.join(temporaryDirectory, 'Chirpity.app'),
+      appOutDir: path.join(temporaryDirectory, 'mac-arm64'),
       electronPlatformName: 'darwin',
       arch: Arch.arm64,
+      packager: { appInfo: { productFilename: 'Chirpity' } },
     });
     assert.equal(fs.existsSync(appleSiliconRunner), true);
   } finally {
