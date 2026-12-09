@@ -5,14 +5,14 @@
 
 
 
-Desktop application to identify bird vocalisations in lengthy audio files. Uses either <a href="https://github.com/kahst/BirdNET-Analyzer">BirdNET</a> or a native AI model tuned for the calls of nocturnal migrants.
+Desktop application to identify bird and other animal vocalisations in lengthy audio files. Uses <a href="https://github.com/kahst/BirdNET-Analyzer">BirdNET</a> by default, with other models tuned for specific use cases available as options.
 
 Author: Matthew Kirkland
 
 ![image](https://github.com/Mattk70/Chirpity-Electron/assets/61826357/96b0af44-3893-4288-8291-cf0f6db89a38)
 
 ## Key Features
-- Uses two Machine Learning models to identify audio files based on the user's needs: BirdNET and the Nocmig model
+- Uses Machine Learning models to identify audio files based on the user's needs, including BirdNET, Perch, Nighthawk and bespoke Nocmig models
 - Supports audio input files such as WAV, MP3, MP4/M4A, AAC, Opus, Ogg, and FLAC
 - Audio analysis can run in the background while exploring the application
 - Tailor species detection based on the season, time of day, or a custom list of species 
