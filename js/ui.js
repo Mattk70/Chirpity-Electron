@@ -2871,6 +2871,19 @@ const setUpWorkerMessaging = () => {
           generateToast({ message: "cancelled" });
           break;
         }
+        case "model-load-failed": {
+          MODEL_DOWNLOAD_ACTIVE = false;
+          DOM.loadingScreen.classList.add("d-none");
+          APPLICATION_LOADED = true;
+          if (args.restoredModel && config.selectedModel !== args.restoredModel) {
+            config.selectedModel = args.restoredModel;
+            document.getElementById("model-to-use").value = args.restoredModel;
+            handleModelChange(args.restoredModel, false);
+            updatePrefs("config.json", config);
+          }
+          displayProgress({ percent: 100, text: "" });
+          break;
+        }
         case "current-file-week": {
           STATE.week = args.week;
           break;
@@ -9294,12 +9307,16 @@ document.addEventListener("labelsUpdated", (e) => {
     STATE.tagsList = STATE.tagsList.filter((item) => item.name !== deleted);
   } else {
     // Find the new or renamed tag
-    const alteredOrNew = tagObjects.find(
+    const changedIndex = tagObjects.findIndex(
       (tag) => !STATE.tagsList.find((t) => t.name === tag.name)
     );
-    STATE.tagsList = tags;
+    const alteredOrNew = tagObjects[changedIndex];
+    if (alteredOrNew) {
+      const previousTag = STATE.tagsList[changedIndex];
+      if (previousTag) alteredOrNew.oldName = previousTag.name;
+    }
     config.debug && console.log("Tag updated:", alteredOrNew);
-    worker.postMessage({ action: "update-tag", alteredOrNew });
+    if (alteredOrNew) worker.postMessage({ action: "update-tag", alteredOrNew });
   }
   config.debug && console.log("Tags list:", STATE.tagsList);
 });
@@ -9527,8 +9544,8 @@ document.addEventListener("filter-labels", (e) => {
 /**
  * Rebuild a model selector from configuration.
  *
- * Custom-only selectors exclude bundled models. The main selector includes all
- * models but disables BirdNET3 for non-members.
+ * Custom-only selectors exclude bundled models and keep local models selectable
+ * for removal. The main selector disables database-only models.
  *
  * @param {boolean} customOnly - Whether to populate only custom models.
  */
@@ -9553,7 +9570,10 @@ async function updateModelOptions(customOnly){
 
     const option = document.createElement('option');
     option.value = model;
-    option.disabled = !customOnly && !freeModels.includes(model) && !STATE.isMember;
+    option.disabled = !customOnly && (
+      !Object.hasOwn(config.models, model) ||
+      (!freeModels.includes(model) && !STATE.isMember)
+    );
     // Get the display name from config.models where available
     option.textContent = config.models[model]?.displayName ?? model;
 

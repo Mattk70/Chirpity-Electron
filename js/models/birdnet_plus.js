@@ -32,7 +32,6 @@ const ONNX_ARCHIVE_FILENAME = "birdnet-plus-onnx.tar.gz";
 const COREML_ARCHIVE_FILENAME = "birdnet-plus-coreml-macos-arm64.tar.gz";
 const LABELS_FILENAME = "BirdNET+_V3.0_Global_12K_Labels.csv";
 const IS_APPLE_SILICON = process.platform === "darwin" && process.arch === "arm64";
-const MODEL_SAMPLE_COUNT = 96000;
 let inputTensor = null;
 let inputData = null;   // persistent Float32Array backing the tensor
 let predictionQueue = Promise.resolve();
@@ -234,7 +233,7 @@ function assertBundledCoreMLRunner() {
  */
 function ensureBuffers(force) {
   if (!inputTensor || force) {
-    inputData = new Float32Array(batchSize * MODEL_SAMPLE_COUNT);
+    inputData = new Float32Array(batchSize * chunkLength);
     inputTensor = inputData;
   }
 }
@@ -404,6 +403,13 @@ async function loadModel(
   if (IS_APPLE_SILICON) {
     const coreMLModelDirectory = path.join(modelDirectory, "model_fp16.mlmodelc");
     runner = new CoreMLRunner(getBundledCoreMLRunnerPath(), coreMLModelDirectory);
+    try {
+      await runner.predict(inputData, batchSize, chunkLength);
+    } catch (error) {
+      runner.close();
+      runner = null;
+      throw error;
+    }
     cancelled = false;
     return;
   }
@@ -469,7 +475,11 @@ onmessage = async (e) => {
         break;
       }
       case "change-window-size": {
-        chunkLength = (runner ? 3 : data.windowSize) * sampleRate;
+        const nextChunkLength = (runner ? 3 : data.windowSize) * sampleRate;
+        if (nextChunkLength !== chunkLength) {
+          chunkLength = nextChunkLength;
+          ensureBuffers(true);
+        }
         break;
       }
       case "load": {
@@ -569,6 +579,14 @@ onmessage = async (e) => {
         error: { message: error.message, code: error.code },
         worker,
       });
+    } else if (modelRequest === "predict") {
+      console.error(error);
+      postMessage({
+        message: "prediction",
+        id: data.id,
+        error: error?.message || String(error),
+        worker,
+      });
     } else {
       console.error(error);
     }
@@ -577,7 +595,7 @@ onmessage = async (e) => {
 
 
 /**
- * Pack audio chunks into a fixed-width ONNX tensor, truncating or zero-padding each chunk.
+ * Pack model-sized audio chunks into a fixed-width tensor, zero-padding shorter chunks.
  *
  * @param {Float32Array[]} audioArray - Audio chunks to place in the batch.
  * @returns {Float32Array} Audio data shaped as batch size by the model's sample count.
@@ -587,8 +605,10 @@ const createAudioTensorBatch = (audioArray) => {
   inputData.fill(0); // clear stale samples/padding from previous batch
   for (let i = 0; i < audioArray.length; i++) {
     const audio = audioArray[i];
-    const len = Math.min(audio.length, MODEL_SAMPLE_COUNT);
-    inputData.set(audio.subarray(0, len), i * MODEL_SAMPLE_COUNT);
+    if (audio.length > chunkLength) {
+      throw new RangeError(`Audio input exceeds the ${chunkLength}-sample model window`);
+    }
+    inputData.set(audio, i * chunkLength);
   }
   // audioArray.length < batchSize just leaves trailing rows zeroed — fine,
   // shape stays [batchSize, chunkLength] every time.
@@ -631,10 +651,10 @@ async function predictBatch(audio, keys, selection, queryMode) {
     const batchedProbs  = Array.from({ length });
     let prediction;
     if (runner) {
-      prediction = await runner.predict(audio, batchSize, MODEL_SAMPLE_COUNT);
+      prediction = await runner.predict(audio, batchSize, chunkLength);
     } else {
       const outputs = await session.run({
-        input: new ort.Tensor("float32", audio, [batchSize, MODEL_SAMPLE_COUNT]),
+        input: new ort.Tensor("float32", audio, [batchSize, chunkLength]),
       });
       prediction = {
         batch: batchSize,

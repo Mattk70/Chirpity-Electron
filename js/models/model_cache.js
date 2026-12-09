@@ -5,6 +5,7 @@ const { pipeline } = require("node:stream/promises");
 const { Transform } = require("node:stream");
 
 const DEFAULT_LOCK_TIMEOUT = 2 * 60 * 1000;
+const CACHE_MAINTENANCE_LOCK_TIMEOUT = 10 * 60 * 1000;
 const REQUIRED_DOWNLOAD_SPACE_MULTIPLIER = 2.5;
 const DISK_SPACE_RESERVE_BYTES = 64 * 1024 * 1024;
 const TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -83,6 +84,112 @@ function saveLatestTag(modelRoot, tag) {
   }
 }
 
+async function withCacheMaintenanceLock(modelRoot, signal, operation) {
+  const lockPath = path.join(modelRoot, ".maintenance.lock");
+  const lockToken = `${process.pid}:${Date.now()}:${Math.random()}`;
+  while (true) {
+    throwIfAborted(signal);
+    try {
+      const lock = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeFileSync(lock, lockToken);
+      } catch (error) {
+        fs.closeSync(lock);
+        fs.unlinkSync(lockPath);
+        throw error;
+      }
+      fs.closeSync(lock);
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > CACHE_MAINTENANCE_LOCK_TIMEOUT) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch (statError) {
+        if (statError.code !== "ENOENT") throw statError;
+      }
+      await waitForRetry(signal);
+    }
+  }
+
+  try {
+    return operation();
+  } finally {
+    try {
+      if (fs.readFileSync(lockPath, "utf8") === lockToken) fs.unlinkSync(lockPath);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+}
+
+function pinModelCacheForProcess(cacheDirectory) {
+  const readersDirectory = path.join(cacheDirectory, ".readers");
+  fs.mkdirSync(readersDirectory, { recursive: true });
+  const readerPath = path.join(readersDirectory, String(process.pid));
+  try {
+    fs.writeFileSync(readerPath, "", { flag: "wx" });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+}
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== "ESRCH";
+  }
+}
+
+function hasActiveModelCacheReaders(cacheDirectory) {
+  const readersDirectory = path.join(cacheDirectory, ".readers");
+  let entries;
+  try {
+    entries = fs.readdirSync(readersDirectory, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    console.warn(`Could not inspect model cache readers for ${path.basename(cacheDirectory)}:`, error.message);
+    return true;
+  }
+
+  let hasActiveReaders = false;
+  for (const entry of entries) {
+    const pid = Number(entry.name);
+    if (!entry.isFile() || !Number.isSafeInteger(pid) || pid <= 0) {
+      hasActiveReaders = true;
+      continue;
+    }
+    if (isProcessAlive(pid)) {
+      hasActiveReaders = true;
+      continue;
+    }
+    try {
+      fs.unlinkSync(path.join(readersDirectory, entry.name));
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        console.warn(`Could not remove stale model cache reader ${entry.name}:`, error.message);
+        hasActiveReaders = true;
+      }
+    }
+  }
+  return hasActiveReaders;
+}
+
+async function retainReadyModelCache(modelRoot, cacheDirectory, isCacheReady, signal, releaseTag) {
+  return withCacheMaintenanceLock(modelRoot, signal, () => {
+    if (!isCacheReady(cacheDirectory)) return false;
+    pinModelCacheForProcess(cacheDirectory);
+    if (releaseTag && saveLatestTag(modelRoot, releaseTag)) {
+      removeOldModelCaches(modelRoot, releaseTag);
+    }
+    return true;
+  });
+}
+
 function removeOldModelCaches(modelRoot, currentTag) {
   let entries;
   try {
@@ -107,6 +214,7 @@ function removeOldModelCaches(modelRoot, currentTag) {
         continue;
       }
     }
+    if (hasActiveModelCacheReaders(oldCacheDirectory)) continue;
 
     try {
       fs.rmSync(oldCacheDirectory, { recursive: true, force: true });
@@ -233,7 +341,7 @@ async function downloadReleaseAsset({
  * @param {(percent: number) => void} [options.onProgress] - Download progress callback.
  * @param {number} [options.lockTimeout] - Time after which a stale download lock may be removed.
  * @param {AbortSignal} [options.signal] - Cancels lookup, lock waiting, download, and installation.
- * @returns {Promise<string>} Path to the ready, versioned model directory.
+ * @returns {Promise<string>} Path to the ready, versioned model directory, retained for this process lifetime.
  * @throws {Error} If free disk space cannot be checked or is insufficient for the download and installation.
  */
 async function ensureModelCache({
@@ -285,7 +393,7 @@ async function ensureModelCache({
       throw new Error(`Invalid cached model release tag: ${cachedTag}`);
     }
     cacheDirectory = path.join(modelRoot, cachedTag);
-    if (!isCacheReady(cacheDirectory)) {
+    if (!await retainReadyModelCache(modelRoot, cacheDirectory, isCacheReady, signal)) {
       throw new Error(
         `Could not check for model updates and cached release ${cachedTag} is incomplete: ${error.message}`
       );
@@ -294,10 +402,10 @@ async function ensureModelCache({
     return cacheDirectory;
   }
 
-  if (isCacheReady(cacheDirectory)) {
-    if (saveLatestTag(modelRoot, release.tag)) {
-      removeOldModelCaches(modelRoot, release.tag);
-    }
+  if (
+    isCacheReady(cacheDirectory) &&
+    await retainReadyModelCache(modelRoot, cacheDirectory, isCacheReady, signal, release.tag)
+  ) {
     return cacheDirectory;
   }
 
@@ -318,7 +426,12 @@ async function ensureModelCache({
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      if (isCacheReady(cacheDirectory)) return cacheDirectory;
+      if (
+        isCacheReady(cacheDirectory) &&
+        await retainReadyModelCache(modelRoot, cacheDirectory, isCacheReady, signal, release.tag)
+      ) {
+        return cacheDirectory;
+      }
       try {
         if (Date.now() - fs.statSync(lockPath).mtimeMs > lockTimeout) {
           fs.unlinkSync(lockPath);
@@ -343,7 +456,12 @@ async function ensureModelCache({
   let stagingDirectory;
   try {
     throwIfAborted(signal);
-    if (isCacheReady(cacheDirectory)) return cacheDirectory;
+    if (
+      isCacheReady(cacheDirectory) &&
+      await retainReadyModelCache(modelRoot, cacheDirectory, isCacheReady, signal, release.tag)
+    ) {
+      return cacheDirectory;
+    }
     assertSufficientDiskSpace(modelRoot, cacheName, release);
     stagingDirectory = fs.mkdtempSync(path.join(path.dirname(cacheDirectory), ".model-cache-"));
     const archivePath = path.join(stagingDirectory, release.assetName);
@@ -357,11 +475,17 @@ async function ensureModelCache({
       throw new Error(`Installed model release ${release.tag} is incomplete`);
     }
 
-    fs.rmSync(cacheDirectory, { recursive: true, force: true });
-    fs.renameSync(extractedDirectory, cacheDirectory);
-    if (saveLatestTag(modelRoot, release.tag)) {
-      removeOldModelCaches(modelRoot, release.tag);
-    }
+    await withCacheMaintenanceLock(modelRoot, signal, () => {
+      if (hasActiveModelCacheReaders(cacheDirectory)) {
+        throw new Error(`Model release ${release.tag} is in use but its cache is incomplete`);
+      }
+      fs.rmSync(cacheDirectory, { recursive: true, force: true });
+      fs.renameSync(extractedDirectory, cacheDirectory);
+      pinModelCacheForProcess(cacheDirectory);
+      if (saveLatestTag(modelRoot, release.tag)) {
+        removeOldModelCaches(modelRoot, release.tag);
+      }
+    });
     return cacheDirectory;
   } finally {
     clearInterval(lockHeartbeat);

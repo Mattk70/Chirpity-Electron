@@ -58,6 +58,47 @@ async function testDownloadsAndInstallsVersionedRelease() {
     assert.equal(downloadCount, 1);
     assert.deepEqual(progress, [0, 100]);
     assert.equal(fs.existsSync(`${modelDirectory}.lock`), false);
+    assert.equal(
+      fs.existsSync(path.join(modelDirectory, '.readers', String(process.pid))),
+      true
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function testPreservesCachesUsedByCurrentProcess() {
+  const root = createTempDirectory();
+  const modelRoot = path.join(root, 'example-model');
+  const oldCache = path.join(modelRoot, 'v1.2.2');
+  fs.mkdirSync(modelRoot, { recursive: true });
+  writeReadyModel(oldCache);
+  try {
+    await ensureModelCache({
+      modelCachePath: root,
+      cacheName: 'example-model',
+      getLatestRelease: async () => ({ ...release, tag: 'v1.2.2' }),
+      isCacheReady: isReady,
+      downloadAsset: async () => assert.fail('cached release should not be downloaded'),
+      installAsset: async () => assert.fail('cached release should not be reinstalled'),
+    });
+
+    await ensureModelCache({
+      modelCachePath: root,
+      cacheName: 'example-model',
+      getLatestRelease: async () => release,
+      isCacheReady: isReady,
+      downloadAsset: async (_release, archivePath) => fs.writeFileSync(archivePath, 'archive'),
+      installAsset: async (_release, _archivePath, extractedDirectory) => {
+        writeReadyModel(extractedDirectory);
+      },
+    });
+
+    assert.equal(isReady(oldCache), true);
+    assert.equal(
+      fs.existsSync(path.join(oldCache, '.readers', String(process.pid))),
+      true
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -352,6 +393,7 @@ async function testNormalizesAbortedRequestErrors() {
 async function run() {
   const tests = [
     ['downloads and installs a versioned release', testDownloadsAndInstallsVersionedRelease],
+    ['preserves caches used by the current process', testPreservesCachesUsedByCurrentProcess],
     ['removes old caches after a successful update', testRemovesOldCachesAfterSuccessfulUpdate],
     ['preserves old caches when an update fails', testPreservesOldCacheWhenUpdateFails],
     ['checks disk space before downloading', testChecksDiskSpaceBeforeDownloading],

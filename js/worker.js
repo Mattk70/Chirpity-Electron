@@ -434,6 +434,46 @@ async function setLabelState({ regenerate }) {
   UI.postMessage({ event: "labels", labels: STATE.filteredLabels });
 }
 
+async function upsertTag(tag) {
+  const databases = [...new Set([memoryDB, diskDB].filter(Boolean))];
+  if (!databases.length) return;
+
+  await dbMutex.lock();
+  try {
+    const sameNameRows = await Promise.all(
+      databases.map(db => db.getAsync("SELECT id FROM tags WHERE name = ?", tag.name))
+    );
+    const oldNameRows = tag.oldName && tag.oldName !== tag.name
+      ? await Promise.all(
+        databases.map(db => db.getAsync("SELECT id FROM tags WHERE name = ?", tag.oldName))
+      )
+      : [];
+    let tagID = oldNameRows.find(Boolean)?.id ?? sameNameRows.find(Boolean)?.id;
+
+    if (tagID === undefined) {
+      const maxIDRows = await Promise.all(
+        databases.map(db => db.getAsync("SELECT COALESCE(MAX(id), -1) AS id FROM tags"))
+      );
+      tagID = Math.max(-1, ...maxIDRows.map(row => Number(row?.id ?? -1))) + 1;
+    }
+
+    await Promise.all(databases.map(async (db, index) => {
+      if (sameNameRows[index]) return;
+      if (oldNameRows[index]) {
+        await db.runAsync(
+          "UPDATE tags SET name = ? WHERE id = ?",
+          tag.name,
+          oldNameRows[index].id
+        );
+        return;
+      }
+      await db.runAsync("INSERT OR IGNORE INTO tags (id, name) VALUES (?, ?)", tagID, tag.name);
+    }));
+  } finally {
+    dbMutex.unlock();
+  }
+}
+
 
 /**
  * Dispatches worker messages by action and performs the corresponding application operation, sending back UI events as needed.
@@ -692,7 +732,7 @@ async function handleMessage(e) {
       break;
     }
     case "get-tags": {
-      const result = await diskDB.allAsync("SELECT id, name FROM tags");
+      const result = await diskDB.allAsync("SELECT id, name FROM tags ORDER BY id");
       UI.postMessage({ event: "tags", tags: result, init: true });
       break;
     }
@@ -798,17 +838,8 @@ async function handleMessage(e) {
     case "update-tag": {
       try {
         const tag = args.alteredOrNew;
-        if (tag?.name) {
-          [memoryDB, diskDB].forEach(db => {
-            db.runAsync(
-              `INSERT INTO tags (id, name) VALUES (?, ?)
-              ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
-              tag.id,
-              tag.name
-            );
-            });
-        }
-        const result = await STATE.db.allAsync("SELECT id, name FROM tags");
+        if (tag?.name) await upsertTag(tag);
+        const result = await STATE.db.allAsync("SELECT id, name FROM tags ORDER BY id");
         UI.postMessage({ event: "tags", tags: result, init: false });
       } catch (error) {
         generateAlert({ message: `Tag update failed: ${error.message}` });
@@ -839,15 +870,9 @@ async function handleMessage(e) {
         STATE.workerQueue?.cancelAll("Prediction aborted");
       }      
       await terminateWorkers();
-      INITIALISED = onLaunch(args).catch(async error => {
-        if (error.name !== "AbortError") throw error;
-        await terminateWorkers();
-        await onLaunch(restoreOptions);
-        UI.postMessage({
-          event: "model-download-cancelled",
-          restoredModel: restoreOptions.model,
-        });
-      });
+      INITIALISED = onLaunch(args).catch(error =>
+        recoverModelLoad(error, restoreOptions, args.model)
+      );
       await INITIALISED;
       await resetEstimates();
       break;
@@ -1014,6 +1039,36 @@ async function handleMessage(e) {
       UI.postMessage("Worker communication lines open");
     }
   }
+}
+
+async function recoverModelLoad(error, restoreOptions, requestedModel) {
+  const cancelled = error.name === "AbortError";
+  if (!cancelled) {
+    if (error.code !== "INSUFFICIENT_MODEL_DISK_SPACE") {
+      generateAlert({ message: `Model ${requestedModel} failed to load.` });
+    }
+    console.warn(`Model ${requestedModel} failed to load`, error.message || error);
+  }
+
+  try {
+    await terminateWorkers();
+  } catch (recoveryError) {
+    console.error("Could not stop workers after model load failure:", recoveryError);
+  }
+  try {
+    await onLaunch(restoreOptions);
+  } catch (recoveryError) {
+    console.error(`Could not restore model ${restoreOptions.model}:`, recoveryError);
+    generateAlert({
+      type: "error",
+      message: `Could not restore model ${restoreOptions.model}: ${recoveryError.message}`,
+    });
+  }
+
+  UI.postMessage({
+    event: cancelled ? "model-download-cancelled" : "model-load-failed",
+    restoredModel: restoreOptions.model,
+  });
 }
 
 function getModelRestoreOptions(requestedOptions) {
@@ -3882,8 +3937,9 @@ async function completeQueryBatch(file) {
  * @param {number} params.threshold - Confidence threshold (same units as returned confidences after scaling to 0–1000); used to filter low-confidence predictions.
  * @param {number} params.predictionLength - Duration to assign to a single prediction frame; used to set detection `end = start + predictionLength`.
  * @param {boolean} params.dropSingles - If true, completed detections with count === 1 are omitted from returned results.
- * @param {boolean} params.isCustomList - If true, defer confidence filtering to custom-list rules outside selection mode.
+ * @param {boolean} params.isCustomList - If true, apply custom-list filtering outside selection mode.
  * @param {boolean|Object} params.selection - Truthy in selection mode, where the fixed confidence threshold is preserved.
+ * @param {(species:number, start:number, confidence:number) => boolean} [params.isDetectionAllowed] - Applies custom-list rules to each frame before emitting or merging it.
  * @param {boolean} [params.merge=true] - If true, enable merge-mode which maintains and updates per-species open detections; if false, use the fast non-merging path.
  * @returns {Array<{species:number,start:number,end:number,confidence:number}>} An array of completed detection objects (species id, absolute start, end, and max confidence scaled to 0–1000). In merge mode this contains detections closed by the processed timestamps; in non-merge mode it contains detections emitted directly from the batch.
  */
@@ -3897,6 +3953,7 @@ function updateDetectionState({
   dropSingles,
   isCustomList,
   selection,
+  isDetectionAllowed,
   merge = true,
 }) {
   const completed = [];
@@ -3918,6 +3975,14 @@ function updateDetectionState({
         const species = ids[j];
         const conf = confs[j] * 1000;
 
+        if (
+          isCustomList &&
+          !selection &&
+          isDetectionAllowed &&
+          !isDetectionAllowed(species, t, conf)
+        ) {
+          continue;
+        }
         if (conf < threshold) {
           if (isCustomList) continue;
           else break;
@@ -3983,6 +4048,14 @@ function updateDetectionState({
       const species = ids[j];
       const conf = confs[j] * 1000;
 
+      if (
+        isCustomList &&
+        !selection &&
+        isDetectionAllowed &&
+        !isDetectionAllowed(species, t, conf)
+      ) {
+        continue;
+      }
       if (conf < threshold) {
         if (isCustomList) continue;
         else break;
@@ -4158,6 +4231,10 @@ const parsePredictions = async (response) => {
       dropSingles: dropSingle,
       isCustomList,
       selection,
+      isDetectionAllowed: isCustomList && !selection
+        ? (species, start, score) =>
+          isCustomListFrameAllowed(species, start, score, metadata.fileStart, modelID)
+        : undefined,
       merge: mergeOverlap,
     });
   });
@@ -5540,6 +5617,20 @@ function allowedByList(result){
       : STATE.detect.confidence);
 
   return score >= minConfidence;
+}
+
+function isCustomListFrameAllowed(species, start, score, fileStart, modelID) {
+  const label = STATE.modelLabels[species];
+  if (typeof label !== "string") {
+    throw new Error(`Missing model label for species ${species}`);
+  }
+  const [, cname] = label.split(getSplitChar());
+  return allowedByList({
+    timestamp: fileStart + start * 1000,
+    cname,
+    score,
+    modelID,
+  });
 }
 
 const sendResult = (index, result, fromDBQuery) => {

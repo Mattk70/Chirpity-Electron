@@ -21,6 +21,7 @@ class CoreMLRunner {
       this.stderr = (this.stderr + chunk.toString("utf8")).slice(-8192);
       if (TIMING_ENABLED) process.stderr.write(chunk);
     });
+    this.child.stdin.on("error", error => this.failRead(error));
     this.child.on("error", error => this.failRead(error));
     this.child.on("close", code => {
       this.exitedError = new Error(`Core ML helper exited (${code}): ${this.stderr.trim()}`);

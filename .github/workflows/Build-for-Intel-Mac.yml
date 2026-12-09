@@ -147,7 +147,7 @@ jobs:
           # Copy self-built onnxruntime-node bindings (from build/onnxruntime/node)  
           # The build is 1.31.1 and has only cpu and webgpu providers enabled, which is sufficient for Chirpity.
           mkdir -p ./node_modules/onnxruntime-node/bin/napi-v6/darwin/x64
-          cp -R ./build/onnxruntime/node/.* ./node_modules/onnxruntime-node/bin/napi-v6/darwin/x64
+          cp -R ./build/onnxruntime/node/. ./node_modules/onnxruntime-node/bin/napi-v6/darwin/x64
       - name: Set platform env vars for ffmpeg
         shell: bash
         run: |

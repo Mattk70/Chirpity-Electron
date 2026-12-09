@@ -47,7 +47,8 @@ function normaliseModels(models = {}, defaultModels = {}) {
 }
 
 /**
- * Aligns a configuration object to the shape and keys of a default configuration.
+ * Aligns a configuration object to the shape and keys of a default configuration,
+ * migrating legacy BirdNET3 selections and model settings to BirdNET+.
  *
  * Mutates `config` in place by removing keys not present in `defaultConfig` and ensuring
  * every key in `defaultConfig` exists in `config`. Arrays are merged with the default
@@ -60,6 +61,21 @@ function normaliseModels(models = {}, defaultModels = {}) {
  * @param {Object} defaultConfig - Reference configuration whose structure and keys should be enforced.
  */
 function syncConfig(config, defaultConfig) {
+  if (config.selectedModel === "birdnet3") {
+    config.selectedModel = "birdnet+";
+  }
+  if (config.models?.birdnet3) {
+    const legacyModel = config.models.birdnet3;
+    const currentModel = config.models["birdnet+"] ?? {};
+    config.models["birdnet+"] = {
+      ...currentModel,
+      ...legacyModel,
+      webgpu: { ...currentModel.webgpu, ...legacyModel.webgpu },
+      tensorflow: { ...currentModel.tensorflow, ...legacyModel.tensorflow },
+    };
+    delete config.models.birdnet3;
+  }
+
   // First, remove keys from config that are not in defaultConfig
   Object.keys(config).forEach((key) => {
     if (!(key in defaultConfig)) {
