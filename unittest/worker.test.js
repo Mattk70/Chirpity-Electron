@@ -67,7 +67,7 @@ test('worker.js file exists', () => {
 let workerContent = '';
 
 test('file is not empty', () => {
-  workerContent = fs.readFileSync(workerPath, 'utf-8');
+  workerContent = fs.readFileSync(workerPath, 'utf-8').replace(/\r\n/g, '\n');
   assert.ok(workerContent.length > 0, 'worker.js file should not be empty');
 });
 
@@ -932,7 +932,7 @@ test('posts model-error when Nighthawk labels cannot be read', () => {
   const nighthawkSource = fs.readFileSync(
     path.join(process.cwd(), 'js', 'models', 'nighthawk.js'),
     'utf8'
-  );
+  ).replace(/\r\n/g, '\n');
   const labelLoader = nighthawkSource.match(
     /try \{\n          const labelFile = path\.join\(appPath, 'labels\.txt'\);[\s\S]*?\n        \} catch \(error\) \{[\s\S]*?\n        \}/
   )?.[0];
