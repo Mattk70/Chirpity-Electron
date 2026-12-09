@@ -928,6 +928,45 @@ test('downloads BirdNET+ assets before adding its species to the database', () =
   assert.match(workerContent, /case "model-error":[\s\S]*?settleModelRuntime\(error\)/);
 });
 
+test('posts model-error when Nighthawk labels cannot be read', () => {
+  const nighthawkSource = fs.readFileSync(
+    path.join(process.cwd(), 'js', 'models', 'nighthawk.js'),
+    'utf8'
+  );
+  const labelLoader = nighthawkSource.match(
+    /try \{\n          const labelFile = path\.join\(appPath, 'labels\.txt'\);[\s\S]*?\n        \} catch \(error\) \{[\s\S]*?\n        \}/
+  )?.[0];
+  assert.ok(labelLoader, 'Nighthawk should handle label loading errors');
+
+  const messages = [];
+  const context = {
+    fs: {
+      readFileSync() {
+        if (context.failRead) throw new Error('labels missing');
+        return 'label one\nlabel two';
+      },
+    },
+    path: { join: (...parts) => parts.join('/') },
+    console: { error() {} },
+    postMessage: message => messages.push(message),
+    worker: 4,
+    failRead: true,
+  };
+  const readLabels = vm.runInNewContext(
+    `(appPath) => { let labels; switch (true) { case true: { ${labelLoader} } } return labels; }`,
+    context
+  );
+
+  assert.equal(readLabels('/models/nighthawk'), undefined);
+  assert.equal(messages[0].message, 'model-error');
+  assert.equal(messages[0].error.message, 'labels missing');
+  assert.equal(messages[0].worker, 4);
+
+  context.failRead = false;
+  assert.deepEqual(Array.from(readLabels('/models/nighthawk')), ['label one', 'label two']);
+  assert.equal(messages.length, 1, 'successful label loading should not emit an error');
+});
+
 test('preserves tag IDs and assigns new tags a shared non-positional ID', async () => {
   class TagsDatabase {
     constructor() {
