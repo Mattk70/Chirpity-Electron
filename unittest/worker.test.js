@@ -575,6 +575,42 @@ test('handles model deletion', () => {
   assert.ok(/onDeleteModel/.test(workerContent), 'Should have onDeleteModel function');
 });
 
+test('refreshes detected species after successfully deleting files', async () => {
+  const deleteFilesCase = workerContent.match(
+    /case "delete-files": \{([\s\S]*?)\n    \}\n    case "update-files":/
+  )?.[1];
+  assert.ok(deleteFilesCase, 'worker should define the delete-files handler');
+
+  let deleteQuery;
+  let deletedIDs;
+  let speciesRefreshes = 0;
+  const alerts = [];
+  const context = {
+    diskDB: {
+      async runAsync(query, ids) {
+        deleteQuery = query;
+        deletedIDs = ids;
+        return { changes: 2 };
+      },
+    },
+    i18nFiles: { en: ['file removed', 'files removed'] },
+    STATE: { locale: 'en' },
+    getDetectedSpecies: () => speciesRefreshes++,
+    generateAlert: alert => alerts.push(alert),
+    console: { error() {} },
+  };
+  const handleDeleteFiles = vm.runInNewContext(
+    `(async args => { switch ("delete-files") { case "delete-files": { ${deleteFilesCase} } } })`,
+    context
+  );
+
+  await handleDeleteFiles({ fileIDs: [5, '6', 'invalid'] });
+  assert.match(deleteQuery, /DELETE FROM files/);
+  assert.equal(deletedIDs, '[5,6]');
+  assert.equal(speciesRefreshes, 1);
+  assert.equal(alerts[0].message, 'goodFilePurge');
+});
+
 test('tracks model readiness', () => {
   assert.ok(/SEEN_MODEL_READY/.test(workerContent), 'Should track model ready state');
 });
@@ -876,11 +912,20 @@ test('downloads BirdNET+ assets before adding its species to the database', () =
   const spawnIndex = launchSource.indexOf('spawnPredictWorkers(model, batchSize, threads)');
   const assetsReadyIndex = launchSource.indexOf('modelPath = await modelAssetsReady');
   const databaseIndex = launchSource.indexOf('loadDB(modelPath)');
+  const runtimeReadyIndex = launchSource.lastIndexOf('await modelRuntimeReady');
 
   assert.ok(launchStart >= 0 && launchEnd > launchStart, 'onLaunch should be defined');
   assert.ok(spawnIndex >= 0, 'BirdNET+ prediction worker should start the asset download');
   assert.ok(assetsReadyIndex > spawnIndex, 'onLaunch should wait for downloaded assets');
   assert.ok(databaseIndex > assetsReadyIndex, 'database species setup should follow the download');
+  assert.ok(runtimeReadyIndex > databaseIndex, 'onLaunch should wait for workers to finish loading');
+
+  const assetReadyStart = workerContent.indexOf('case "model-assets-ready":');
+  const assetReadyEnd = workerContent.indexOf('case "model-download-cancelled":', assetReadyStart);
+  const assetReadyCase = workerContent.slice(assetReadyStart, assetReadyEnd);
+  assert.doesNotMatch(assetReadyCase, /settleModelRuntime/, 'asset delivery must not imply model readiness');
+  assert.match(workerContent, /case "model-ready":[\s\S]*?settleModelRuntime\(\)/);
+  assert.match(workerContent, /case "model-error":[\s\S]*?settleModelRuntime\(error\)/);
 });
 
 test('preserves tag IDs and assigns new tags a shared non-positional ID', async () => {
@@ -974,6 +1019,148 @@ test('disables database-only models while keeping them available for removal', (
   assert.equal(isDisabled('custom-model', false, {}, true), true);
   assert.equal(isDisabled('custom-model', false, { 'custom-model': {} }, true), false);
   assert.equal(isDisabled('custom-model', true, {}, false), false);
+});
+
+test('renders BirdNET+ and legacy BirdNET3 model icons with their intended titles', () => {
+  const uiPath = path.join(process.cwd(), 'js', 'ui.js');
+  const uiContent = fs.readFileSync(uiPath, 'utf8');
+  const iconSource = uiContent.match(
+    /const updateModelIcon = \(model\) => \{[\s\S]*?\n\}/
+  )?.[0];
+  assert.ok(iconSource, 'updateModelIcon should exist');
+
+  const createImage = () => ({
+    attributes: {},
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+    },
+  });
+  const context = {
+    document: {
+      createElement: tag => tag === 'img' ? createImage() : {},
+    },
+    DOM: {
+      modelIcon: {
+        children: [],
+        replaceChildren(...children) {
+          this.children = children;
+        },
+        appendChild(child) {
+          this.children.push(child);
+        },
+      },
+    },
+    i18n: { get: () => ({ custom: 'Custom' }) },
+  };
+  const updateModelIcon = vm.runInNewContext(
+    `${iconSource}; updateModelIcon;`,
+    context
+  );
+
+  updateModelIcon('birdnet+');
+  assert.equal(context.DOM.modelIcon.children[0].attributes.src, 'img/icon/birdnet_logo.png');
+  assert.equal(context.DOM.modelIcon.children[0].attributes.title, 'BirdNET+');
+  assert.equal(context.DOM.modelIcon.children[1].textContent, '+');
+
+  updateModelIcon('birdnet3');
+  assert.equal(context.DOM.modelIcon.children[0].attributes.title, 'BirdNET3 (preview 3.1)');
+});
+
+test('reserves one analysis request until the model is ready or the request is cancelled', async () => {
+  const uiContent = fs.readFileSync(path.join(process.cwd(), 'js', 'ui.js'), 'utf8');
+  const postSource = uiContent.match(
+    /function postAnalyseMessage\(args\) \{[\s\S]*?\n\}/
+  )?.[0];
+  const cancelSource = uiContent.match(
+    /function cancelPendingAnalysisRequest\(\) \{[\s\S]*?\n\}/
+  )?.[0];
+  assert.ok(postSource && cancelSource, 'UI should define analysis request reservation handlers');
+
+  const waits = [];
+  const posted = [];
+  const toasts = [];
+  const context = {
+    PREDICTING: false,
+    pendingAnalysisRequest: null,
+    modelReady: false,
+    utils: {
+      waitFor: predicate => new Promise((resolve, reject) => {
+        waits.push({ predicate, resolve, reject });
+      }),
+      disableMenuItem() {},
+    },
+    generateToast: toast => toasts.push(toast),
+    console: { error() {} },
+    powerSave() {},
+    disableSettingsDuringAnalysis() {},
+    STATE: { summary: [] },
+    analyseReset() {},
+    refreshResultsView() {},
+    resetResults() {},
+    DOM: { resultHeader: { classList: { replace() {} } } },
+    worker: {
+      postMessage: message => {
+        if (context.failPost) throw new Error('post failed');
+        posted.push(message);
+      },
+    },
+    failPost: false,
+  };
+  const { postAnalyseMessage, cancelPendingAnalysisRequest } = vm.runInNewContext(
+    `${postSource}\n${cancelSource}; ({ postAnalyseMessage, cancelPendingAnalysisRequest });`,
+    context
+  );
+  const args = { start: 0 };
+
+  const firstRequest = postAnalyseMessage(args);
+  postAnalyseMessage(args);
+  assert.equal(waits.length, 1);
+  assert.equal(toasts.length, 1, 'a second click should be rejected while a request waits');
+
+  context.modelReady = true;
+  waits[0].resolve();
+  await firstRequest;
+  assert.equal(posted.length, 1);
+  assert.equal(context.pendingAnalysisRequest, null);
+
+  context.PREDICTING = false;
+  context.modelReady = false;
+  const cancelledRequest = postAnalyseMessage(args);
+  cancelPendingAnalysisRequest();
+  waits[1].resolve();
+  await cancelledRequest;
+  assert.equal(posted.length, 1, 'a cancelled request must not be posted');
+  assert.equal(context.pendingAnalysisRequest, null);
+
+  const unreadyRequest = postAnalyseMessage(args);
+  waits[2].resolve();
+  await unreadyRequest;
+  assert.equal(posted.length, 1, 'a request must recheck modelReady before posting');
+  assert.equal(context.pendingAnalysisRequest, null);
+
+  context.modelReady = true;
+  context.disableSettingsDuringAnalysis = enabled => {
+    if (enabled) context.modelReady = false;
+  };
+  const readinessRace = postAnalyseMessage(args);
+  waits[3].resolve();
+  await readinessRace;
+  assert.equal(posted.length, 1, 'model readiness should be checked immediately before posting');
+  assert.equal(context.pendingAnalysisRequest, null);
+  context.disableSettingsDuringAnalysis = () => {};
+
+  const failedWait = postAnalyseMessage(args);
+  waits[4].reject(new Error('wait failed'));
+  await failedWait;
+  assert.equal(context.pendingAnalysisRequest, null, 'failed waits should release the reservation');
+
+  context.modelReady = true;
+  context.failPost = true;
+  const failedPost = postAnalyseMessage(args);
+  waits[5].resolve();
+  await failedPost;
+  assert.equal(context.pendingAnalysisRequest, null, 'failed posts should release the reservation');
+  assert.equal(context.PREDICTING, false, 'failed posts should restore prediction state');
 });
 
 test('passes the downloaded BirdNET+ labels path to species setup', () => {

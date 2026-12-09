@@ -57,6 +57,8 @@ let modelDownloadWorker = null;
 let UI;
 let initialiseResolve;
 let initialiseReject;
+let modelRuntimeResolve;
+let modelRuntimeReject;
 const i18nFiles = {
   en: ["file", "files"],
   fr: ["fichier", "fichiers"],
@@ -742,7 +744,7 @@ async function handleMessage(e) {
           .map(id => Number(id))
           .filter(id => Number.isInteger(id));
         if (!fileIDs.length) break;
-        await diskDB.runAsync(
+        const result = await diskDB.runAsync(
           "DELETE FROM files WHERE id IN (SELECT value FROM json_each(?))",
           JSON.stringify(fileIDs)
         );
@@ -1368,7 +1370,7 @@ async function onChangeMode(mode) {
 /**
  * Initialize application state, databases, and prediction workers for the specified model.
  *
- * Loads or creates the disk and memory databases as needed, sets the runtime sample rate and detection backend, updates global STATE with model and database info, regenerates label state, and spawns prediction workers.
+ * Loads or creates the disk and memory databases as needed, sets the runtime sample rate and detection backend, updates global STATE with model and database info, regenerates label state, and waits for prediction workers to finish loading.
  *
  * @param {Object} options - Launch configuration.
  * @param {string} [options.model="chirpity"] - Model identifier; determines sample rate and which labels/species to load.
@@ -1422,6 +1424,12 @@ async function onLaunch({
     await resetEstimates();
   }
 
+  const modelRuntimeReady = new Promise((resolve, reject) => {
+    modelRuntimeResolve = resolve;
+    modelRuntimeReject = reject;
+  });
+  modelRuntimeReady.catch(() => {});
+
   sampleRate = sampleRates[model] || 48_000;
   STATE.detect.backend = backend;
   BATCH_SIZE = batchSize;
@@ -1472,6 +1480,15 @@ async function onLaunch({
     : diskDB;
   STATE.update({ db });
   if (!modelAssetsReady) spawnPredictWorkers(model, batchSize, threads);
+  await modelRuntimeReady;
+}
+
+function settleModelRuntime(error) {
+  const settle = error ? modelRuntimeReject : modelRuntimeResolve;
+  modelRuntimeResolve = null;
+  modelRuntimeReject = null;
+  if (error) settle?.(error);
+  else settle?.();
 }
 
 /**
@@ -3479,6 +3496,7 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
         `Worker ${i} is suffering, shutting it down.`,
         e.message
       );
+      settleModelRuntime(new Error(`Prediction worker ${i} failed: ${e.message}`));
       if (modelAssetsReject) {
         const reject = modelAssetsReject;
         modelAssetsResolve = null;
@@ -4567,6 +4585,7 @@ async function parseMessage(e) {
           sampleRate = response.sampleRate;
           const backend = response.backend;
           DEBUG && console.log(backend);
+          settleModelRuntime();
 
           UI.postMessage({
             event: "model-ready",
@@ -4581,11 +4600,13 @@ async function parseMessage(e) {
       UI.postMessage({ event: "model-download-state", active: false });
       sendProgress("", 100);
       const {cause, model} = response;
+      const error = new Error(`${model} failed to load: ${cause || "unknown error"}`);
+      settleModelRuntime(error);
       if (modelAssetsReject) {
         const reject = modelAssetsReject;
         modelAssetsResolve = null;
         modelAssetsReject = null;
-        reject(new Error(`${model} failed to load: ${cause || "unknown error"}`));
+        reject(error);
       }
       generateAlert({message: 'noDLL', type: 'error', variables: {cause: cause || '', model}});
       console.warn(`${model} load failure: `, cause);
@@ -4601,6 +4622,7 @@ async function parseMessage(e) {
         const errorInfo = response.error || {};
         const error = new Error(errorInfo.message || "Unknown error");
         if (errorInfo.code) error.code = errorInfo.code;
+        settleModelRuntime(error);
         if (modelAssetsReject) {
           const reject = modelAssetsReject;
           modelAssetsResolve = null;

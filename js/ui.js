@@ -391,6 +391,7 @@ window.modelReady = false;
 let PREDICTING = false,
   app_t0 = Date.now();
 let MODEL_DOWNLOAD_ACTIVE = false;
+let pendingAnalysisRequest = null;
 
 
 
@@ -1740,9 +1741,9 @@ const showQueryModal = () => {
 }
 
 /**
- * Initiates an analysis request to the worker and updates UI state to prevent concurrent analyses.
+ * Reserves and initiates an analysis request, preventing concurrent requests while the model becomes ready.
  *
- * Disables analysis-related controls and, when the request targets the whole file (not a selection), clears and resets the results view before posting the analyse action to the worker. If an analysis is already in progress, shows a warning and does nothing.
+ * Waits for model readiness, rechecks request ownership before posting, then disables relevant controls and resets the results view for whole-file analysis. If another analysis is active or pending, shows a warning and does nothing.
  *
  * @param {Object} args - Analysis request parameters.
  * @param {number} args.start - Start position (seconds) for the analysis window.
@@ -1752,12 +1753,25 @@ const showQueryModal = () => {
  * @param {boolean} [args.fromDB=false] - If true, indicates the request originates from database navigation (affects UI state handling).
  */
 function postAnalyseMessage(args) {
-  if (PREDICTING) {
+  if (PREDICTING || pendingAnalysisRequest) {
     generateToast({ type: "warning", message: "analysisUnderway" });
     return;
   }
 
-  utils.waitFor(() => modelReady, 500).then(() => {
+  const request = { cancelled: false };
+  pendingAnalysisRequest = request;
+  return utils.waitFor(() => request.cancelled || modelReady, 500).then(() => {
+    if (pendingAnalysisRequest !== request || request.cancelled) return;
+    if (!modelReady) {
+      pendingAnalysisRequest = null;
+      request.cancelled = true;
+      generateToast({
+        type: "warning",
+        message: "Model is not ready. Please wait for it to finish loading.",
+      });
+      return;
+    }
+
     t0_analysis = Date.now();
     utils.disableMenuItem(["analyseSelection", "explore", "charts", "save2db"]);
     const selection = !!args.end;
@@ -1777,6 +1791,20 @@ function postAnalyseMessage(args) {
         "text-bg-secondary"
       );
     }
+
+    if (pendingAnalysisRequest !== request || !modelReady) {
+      if (pendingAnalysisRequest === request) {
+        pendingAnalysisRequest = null;
+        request.cancelled = true;
+        if (!args.fromDB) {
+          PREDICTING = false;
+          powerSave(false);
+          disableSettingsDuringAnalysis(false);
+        }
+      }
+      return;
+    }
+
     worker.postMessage({
       action: "analyse",
       start: args.start,
@@ -1785,7 +1813,24 @@ function postAnalyseMessage(args) {
       reanalyse: args.reanalyse,
       circleClicked: args.fromDB,
     });
-  })
+    pendingAnalysisRequest = null;
+  }).catch(error => {
+    if (pendingAnalysisRequest !== request) return;
+    pendingAnalysisRequest = null;
+    request.cancelled = true;
+    if (!args.fromDB) {
+      PREDICTING = false;
+      powerSave(false);
+      disableSettingsDuringAnalysis(false);
+    }
+    console.error("Analysis request failed:", error);
+    generateToast({ type: "error", message: `Analysis request failed: ${error.message}` });
+  });
+}
+
+function cancelPendingAnalysisRequest() {
+  if (pendingAnalysisRequest) pendingAnalysisRequest.cancelled = true;
+  pendingAnalysisRequest = null;
 }
 
 let openStreetMapTimer,
@@ -3788,7 +3833,8 @@ const updateModelIcon = (model) => {
     case 'birdnet':
       title = "BirdNET";
       break;
-    case /birdnet.+/i.test(model):
+    case 'birdnet+':
+    case 'birdnet3':
       title = model === 'birdnet3' ? "BirdNET3 (preview 3.1)" : "BirdNET+";
       model = 'birdnet';
       showVersion3 = true;
@@ -3866,6 +3912,7 @@ DOM.customListSelector.addEventListener("click", async () => {
  * Request that the analysis worker load the currently configured model.
  */
 const loadModel = () => {
+  cancelPendingAnalysisRequest();
   PREDICTING = false;
   modelReady = false;
   t0_warmup = Date.now();
