@@ -4889,6 +4889,13 @@ async function renderResult({
     const isBatpack = /batpack/i.test(model ?? "");
     const isBN3 = /birdnet.+/i.test(model ?? "");
     let bn3Badge = '';
+
+    const modelName = isBatpack
+      ? "Bats"
+      : config.models[model]
+      ? utils.escapeHTML(config.models[model].displayName)
+      : model === 'birdnet3' ? 'BirdNET+ (preview 3.1)' : 'User';
+
     if (isBN3) {
       model = model.slice(0, -1);
       bn3Badge = '<span class="position-absolute top-0 start-100 translate-middle badge rounded-pill text-dark fs-5 p-0">+</span>';
@@ -4899,11 +4906,6 @@ async function renderResult({
         ? model
         : 'custom';
 
-    const modelName = isBatpack
-      ? "Bats"
-      : config.models[model]
-      ? utils.escapeHTML(config.models[model].displayName)
-      : 'User';
     const dayNight = isDaylight ? "daytime" : "nighttime";
     const commentHTML = comment
       ? `<span title="${comment.replaceAll(
