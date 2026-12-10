@@ -70,6 +70,9 @@ function syncConfig(config, defaultConfig) {
     config.models["birdnet+"] = {
       ...currentModel,
       ...legacyModel,
+      ...(defaultConfig.models?.["birdnet+"]?.displayName
+        ? { displayName: defaultConfig.models["birdnet+"].displayName }
+        : {}),
       webgpu: { ...currentModel.webgpu, ...legacyModel.webgpu },
       tensorflow: { ...currentModel.tensorflow, ...legacyModel.tensorflow },
     };

@@ -18,6 +18,7 @@ async function run() {
     models: {
       birdnet: { list: "birds" },
       birdnet3: {
+        displayName: "BirdNET+ (preview 3.1)",
         list: "custom",
         customListFile: "/models/custom.txt",
         webgpu: { threads: 4, batchSize: 12 },
@@ -30,6 +31,7 @@ async function run() {
     models: {
       birdnet: { list: "birds" },
       "birdnet+": {
+        displayName: "BirdNET+",
         list: "birds",
         webgpu: { threads: 1, batchSize: 8 },
         tensorflow: { threads: 2, batchSize: 8 },
@@ -41,6 +43,7 @@ async function run() {
 
   assert.equal(config.selectedModel, "birdnet+");
   assert.equal(Object.hasOwn(config.models, "birdnet3"), false);
+  assert.equal(config.models["birdnet+"].displayName, "BirdNET+");
   assert.equal(config.models["birdnet+"].list, "custom");
   assert.equal(config.models["birdnet+"].customListFile, "/models/custom.txt");
   assert.deepEqual(config.models["birdnet+"].webgpu, { threads: 4, batchSize: 12 });

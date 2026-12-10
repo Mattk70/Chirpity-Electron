@@ -1563,6 +1563,13 @@ test('authenticates GitHub release metadata requests when GH_TOKEN is available'
 
   const getHeadersWithoutToken = vm.runInNewContext(source, { process: { env: {} } });
   assert.equal(getHeadersWithoutToken().Authorization, undefined);
+
+  assert.match(
+    modelContent,
+    /error\.statusCode !== 401 \|\| !headers\.Authorization/,
+    'a rejected token should trigger an anonymous release metadata retry'
+  );
+  assert.match(modelContent, /delete anonymousHeaders\.Authorization/);
 });
 
 test('custom-list confidence overrides can admit detections below five percent', () => {

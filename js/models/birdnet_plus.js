@@ -92,7 +92,10 @@ function getReleaseResponse(url, redirects = 0, headers = {}, signal) {
           host === "api.github.com" && response.headers["x-ratelimit-remaining"] === "0"
             ? "; GitHub API rate limit exceeded"
             : "";
-        reject(new Error(`BirdNET+ download failed (HTTP ${status} from ${host}${rateLimitMessage})`));
+        const error = new Error(`BirdNET+ download failed (HTTP ${status} from ${host}${rateLimitMessage})`);
+        error.statusCode = status;
+        error.host = host;
+        reject(error);
         return;
       }
       resolve(response);
@@ -124,7 +127,16 @@ function getReleaseApiHeaders() {
  * @throws {Error} If GitHub cannot be reached or the latest release lacks a valid platform archive.
  */
 async function getLatestModelRelease(signal) {
-  const response = await getReleaseResponse(MODEL_RELEASES_URL, 0, getReleaseApiHeaders(), signal);
+  const headers = getReleaseApiHeaders();
+  let response;
+  try {
+    response = await getReleaseResponse(MODEL_RELEASES_URL, 0, headers, signal);
+  } catch (error) {
+    if (error.statusCode !== 401 || !headers.Authorization) throw error;
+    const anonymousHeaders = { ...headers };
+    delete anonymousHeaders.Authorization;
+    response = await getReleaseResponse(MODEL_RELEASES_URL, 0, anonymousHeaders, signal);
+  }
   const chunks = [];
   for await (const chunk of response) chunks.push(chunk);
 
