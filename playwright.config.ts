@@ -2,10 +2,10 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './test',
-  fullyParallel: false,
+  fullyParallel: true,
   // Each test launches Electron (+ ONNX models). A hosted macOS runner is small,
   // so don't oversubscribe it.
-  workers: 1,
+  workers: 4,
   retries: process.env.CI ? 1 : 0,
   // App launch (up to ~30s cold) now counts toward the test, so be generous.
   timeout: 180_000,
