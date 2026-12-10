@@ -480,7 +480,7 @@ async function createWindow() {
   mainWindow.setMenuBarVisibility(!!process.env.CI);
 
   // and load the index.html of the app.
-  mainWindow.loadFile("index.html");
+  mainWindow.loadFile(path.join(__dirname, "index.html"));
 
   mainWindow.once("ready-to-show", () => {
     mainWindow.show();
@@ -531,7 +531,7 @@ async function createWorker() {
   // Track window state
   mainWindowStateKeeper.track(workerWindow);
   workerWindow.setIcon(__dirname + "/img/icon/icon.png");
-  await workerWindow.loadFile("worker.html");
+  await workerWindow.loadFile(path.join(__dirname, "worker.html"));
 
   workerWindow.on("closed", () => {
     workerWindow = undefined;
