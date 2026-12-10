@@ -131,10 +131,10 @@ jobs:
         with: 
           node-version: '24.19.0'
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.14
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.14.x'
 
       - name: Verify model files exist
         run: |
