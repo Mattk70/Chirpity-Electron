@@ -22,6 +22,7 @@ try {
 }
 async function supportsWebGPUFloat16() {
   if (!navigator.gpu) return false;
+  if (process.platform === "linux" ) return true
   try {
     const adapter = await navigator.gpu.requestAdapter();
     return !!adapter?.features.has("shader-f16");
@@ -30,7 +31,7 @@ async function supportsWebGPUFloat16() {
   }
 }
 
-const { log } = require("node:console");
+
 const { NEW_TO_OLD_TAXONOMY } = require("../utils/new_to_old_taxonomy.js");
 
 let session = null;

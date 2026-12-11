@@ -16,13 +16,15 @@ const {
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("force-high-performance-gpu");
 app.commandLine.appendSwitch("xdg-portal-required-version", "4");
+app.commandLine.appendSwitch("enable-unsafe-webgpu");
 
-// const isX11 = process.platform === 'linux' && !!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
-// if (isX11) {
-  // WebGPU flags needed for Linux
-  app.commandLine.appendSwitch("enable-unsafe-webgpu");
-  app.commandLine.appendSwitch("enable-features", "Vulkan");
-// }
+const isX11 = process.platform === 'linux' && !!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+if (isX11) {
+  // WebGPU flags needed for X11, see https://github.com/gpuweb/gpuweb/wiki/Implementation-Status
+  app.commandLine.appendSwitch("enable-features", "Vulkan,VulkanFromANGLE");
+  app.commandLine.appendSwitch("ozone-platform", "x11");
+  app.commandLine.appendSwitch("use-angle", "vulkan");
+}
 process.env["TF_ENABLE_ONEDNN_OPTS"] = "1";
 
 // Set the AppUserModelID (to prevent the two pinned icons bug)

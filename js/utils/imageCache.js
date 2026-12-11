@@ -40,29 +40,47 @@ async function parseImageJSON() {
  * @throws {TypeError} Rejects on a network failure after the original fetch error is caught.
  */
 async function getAviCommonsImage(sciName) {
-    sciName = OLD_TO_NEW_TAXONOMY[sciName] || NEW_TO_OLD_TAXONOMY[sciName] || sciName;
     imageJSON ??= await parseImageJSON();
-    const source = imageJSON?.[sciName];
 
-    if (!source?.code || !source?.key) {
-        throw new Error(`No Avicommons image source found for ${sciName}`);
+    const candidates = [
+        sciName,
+        OLD_TO_NEW_TAXONOMY[sciName],
+        NEW_TO_OLD_TAXONOMY[sciName]
+    ].filter((candidate, index, all) => candidate && all.indexOf(candidate) === index);
+
+    let lastError;
+
+    for (const candidate of candidates) {
+        const source = imageJSON?.[candidate];
+
+        if (!source?.code || !source?.key) {
+            lastError = new Error(`No Avicommons image source found for ${candidate}`);
+            continue;
+        }
+
+        const {code, key, by, license} = source;
+        const url = `https://static.avicommons.org/${code}-${key}-320.jpg`;
+        const filePath = path.join(thumbnailDir, `${candidate}.jpg`);
+
+        try {
+            await fs.mkdir(thumbnailDir, { recursive: true });
+
+            const response = await fetch(url);
+
+            if (!response.ok) {
+                throw new Error(`Failed to fetch image for ${candidate}: HTTP ${response.status}`);
+            }
+
+            const buffer = Buffer.from(await response.arrayBuffer());
+            await fs.writeFile(filePath, buffer);
+
+            return [filePath, license, by];
+        } catch (error) {
+            lastError = error;
+        }
     }
-    const {code, key, by, license} = source;
-    const url = `https://static.avicommons.org/${code}-${key}-320.jpg`;
-    const filePath = path.join(thumbnailDir, `${sciName}.jpg`);
 
-    await fs.mkdir(thumbnailDir, { recursive: true });
-
-    const response = await fetch(url);
-
-    if (!response.ok) {
-        throw new Error(`Failed to fetch image for ${sciName}: HTTP ${response.status}`);
-    }
-
-    const buffer = Buffer.from(await response.arrayBuffer());
-    await fs.writeFile(filePath, buffer);
-
-    return [filePath, license, by];
+    throw lastError || new Error(`No Avicommons image source found for ${sciName}`);
 }
 
 /**
