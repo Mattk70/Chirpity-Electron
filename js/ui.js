@@ -148,6 +148,10 @@ const GLOBAL_ACTIONS = {
       insertManualRecord({...HISTORY.pop(), undo: true});
   },
   Escape: () => {
+    if (MODEL_DOWNLOAD_ACTIVE) {
+      worker.postMessage({ action: "cancel-model-download" });
+      return;
+    }
     if (PREDICTING || STATE.training) {
       worker.postMessage({
         action: "abort",
@@ -386,6 +390,8 @@ window.modelReady = false;
 
 let PREDICTING = false,
   app_t0 = Date.now();
+let MODEL_DOWNLOAD_ACTIVE = false;
+let pendingAnalysisRequest = null;
 
 
 
@@ -455,6 +461,15 @@ chartContainer.addEventListener("mousedown", (e) => {
 
 // Set default Options
 let config;
+const isCoreMLBirdNETPlus = (model) =>
+  model === "birdnet+" && window.electron.isAppleSilicon;
+const enforceCoreMLSettings = (model) => {
+  if (!isCoreMLBirdNETPlus(model)) return;
+  config.models[model].backend = "webgpu";
+  config.models[model].webgpu.batchSize = 16;
+  config.models[model].windowSize = 3;
+  config.webgpu.batchSize = 16;
+};
 
 /** Collect DIAGNOSTICS Information
 DIAGNOSTICS keys:
@@ -1726,9 +1741,9 @@ const showQueryModal = () => {
 }
 
 /**
- * Initiates an analysis request to the worker and updates UI state to prevent concurrent analyses.
+ * Reserves and initiates an analysis request, preventing concurrent requests while the model becomes ready.
  *
- * Disables analysis-related controls and, when the request targets the whole file (not a selection), clears and resets the results view before posting the analyse action to the worker. If an analysis is already in progress, shows a warning and does nothing.
+ * Waits for model readiness, rechecks request ownership before posting, then disables relevant controls and resets the results view for whole-file analysis. If another analysis is active or pending, shows a warning and does nothing.
  *
  * @param {Object} args - Analysis request parameters.
  * @param {number} args.start - Start position (seconds) for the analysis window.
@@ -1738,13 +1753,30 @@ const showQueryModal = () => {
  * @param {boolean} [args.fromDB=false] - If true, indicates the request originates from database navigation (affects UI state handling).
  */
 function postAnalyseMessage(args) {
-  if (!PREDICTING) {
-    // Start a timer
+  if (PREDICTING || pendingAnalysisRequest) {
+    generateToast({ type: "warning", message: "analysisUnderway" });
+    return;
+  }
+
+  const request = { cancelled: false };
+  pendingAnalysisRequest = request;
+  return utils.waitFor(() => request.cancelled || modelReady, 500).then(() => {
+    if (pendingAnalysisRequest !== request || request.cancelled) return;
+    if (!modelReady) {
+      pendingAnalysisRequest = null;
+      request.cancelled = true;
+      generateToast({
+        type: "warning",
+        message: "Model is not ready. Please wait for it to finish loading.",
+      });
+      return;
+    }
+
     t0_analysis = Date.now();
     utils.disableMenuItem(["analyseSelection", "explore", "charts", "save2db"]);
     const selection = !!args.end;
     const filesInScope = args.filesInScope;
-    if (!args.fromDB){
+    if (!args.fromDB) {
       PREDICTING = true;
       powerSave(true);
       disableSettingsDuringAnalysis(true);
@@ -1754,20 +1786,51 @@ function postAnalyseMessage(args) {
       analyseReset();
       refreshResultsView();
       resetResults();
-      // change result header to indicate deactivation
-      DOM.resultHeader.classList.replace("text-bg-dark", "text-bg-secondary");
+      DOM.resultHeader.classList.replace(
+        "text-bg-dark",
+        "text-bg-secondary"
+      );
     }
+
+    if (pendingAnalysisRequest !== request || !modelReady) {
+      if (pendingAnalysisRequest === request) {
+        pendingAnalysisRequest = null;
+        request.cancelled = true;
+        if (!args.fromDB) {
+          PREDICTING = false;
+          powerSave(false);
+          disableSettingsDuringAnalysis(false);
+        }
+      }
+      return;
+    }
+
     worker.postMessage({
       action: "analyse",
       start: args.start,
       end: args.end,
-      filesInScope: filesInScope,
+      filesInScope,
       reanalyse: args.reanalyse,
       circleClicked: args.fromDB,
     });
-  } else {
-    generateToast({ type: "warning", message: "analysisUnderway" });
-  }
+    pendingAnalysisRequest = null;
+  }).catch(error => {
+    if (pendingAnalysisRequest !== request) return;
+    pendingAnalysisRequest = null;
+    request.cancelled = true;
+    if (!args.fromDB) {
+      PREDICTING = false;
+      powerSave(false);
+      disableSettingsDuringAnalysis(false);
+    }
+    console.error("Analysis request failed:", error);
+    generateToast({ type: "error", message: `Analysis request failed: ${error.message}` });
+  });
+}
+
+function cancelPendingAnalysisRequest() {
+  if (pendingAnalysisRequest) pendingAnalysisRequest.cancelled = true;
+  pendingAnalysisRequest = null;
 }
 
 let openStreetMapTimer,
@@ -2335,12 +2398,12 @@ const defaultConfig = {
   list: "birds",
   models: {
     birdnet: {displayName: 'BirdNET', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: null, batchSize: 8},  customListFile: ''},
-    birdnet3: {displayName: 'BirdNET+ (preview 3.1)', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: 2, batchSize: 8},  customListFile: '', windowSize: 3},
+    'birdnet+': {displayName: 'BirdNET+', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: 2, batchSize: 8},  customListFile: '', windowSize: 3},
     chirpity: {displayName: 'Nocmig', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: null, batchSize: 8},  customListFile: ''},
     nocmig: {displayName: 'Nocmig V2 (Beta)', backend: 'webgpu', list: 'birds', webgpu: {threads: 1, batchSize: 8}, tensorflow: {threads: null, batchSize: 8},  customListFile: ''},
   },
   local: true,
-  speciesThreshold: 0.5,
+  speciesThreshold: 0.1,
   useWeek: false,
   selectedModel: "birdnet",
   locale: "en",
@@ -2395,7 +2458,7 @@ const defaultConfig = {
   fileStartMtime: false,
   keyAssignment: {},
 };
-let dirname, appPath, tempPath, systemLocale, isMac;
+let dirname, appPath, tempPath, systemLocale, isMac, birdnetPlusLabelsPath;
 
 /**
  * Initialize application configuration, model workers, localization, and UI state after the window loads.
@@ -2509,7 +2572,7 @@ window.onload = async () => {
     }
   }
   if (!isMember){
-    config.selectedModel === 'birdnet3' && (config.selectedModel = 'birdnet');
+    /^birdnet.+$/.test(config.selectedModel) && (config.selectedModel = 'birdnet');
     config.customColormap.autoGain = false;
     config.customColormap.scale = 'linear';
     config.customColormap.preEmphasis = 0;
@@ -2518,6 +2581,10 @@ window.onload = async () => {
     config.customColormap.noverlap = 0.5;
   }
   const selectedModel = config.selectedModel;
+  if (isTestEnv && !isCoreMLBirdNETPlus(selectedModel)) {
+    config.models[selectedModel].backend = "tensorflow";
+  }
+  enforceCoreMLSettings(selectedModel);
 
   // Set Local classes to include for BirdNET3
   detect.classes.forEach(cls => {
@@ -2555,9 +2622,6 @@ window.onload = async () => {
     VERSION
   });
   t0_warmup = Date.now();
-  if (isTestEnv) {
-    config.models[selectedModel].backend = "tensorflow";
-  }
   const modelOptions = config.models[selectedModel];
   const backend = modelOptions.backend;
   config.models[selectedModel].tensorflow.threads ??= DIAGNOSTICS['Physical Cores'] || 2;
@@ -2714,7 +2778,7 @@ window.onload = async () => {
   DOM.batchSizeSlider.max = Math.max(parseInt(160 / (24576 / GPU_RAM)), 32);
   DOM.threadSlider.value = config[config.models[config.selectedModel].backend].threads;
   DOM.numberOfThreads.textContent = DOM.threadSlider.value;
-  const windowSize = config.models['birdnet3'].windowSize;
+  const windowSize = config.models[config.selectedModel].windowSize ?? 3;
   DOM.windowSizeSlider.value = windowSize;
   DOM.windowSizeValue.textContent = windowSize;
   DOM.defaultLat.value = config.latitude;
@@ -2826,7 +2890,43 @@ const setUpWorkerMessaging = () => {
           break;
         }
         case "footer-progress": {
-          displayProgress(args.progress, args.text);
+          const translatedTemplate = args.translationKey &&
+            STATE.i18n?.[args.translationKey]?.[0];
+          const text = utils.interpolate(
+            translatedTemplate || args.text,
+            args.variables || {}
+          );
+          displayProgress(args.progress, text);
+          break;
+        }
+        case "model-download-state": {
+          MODEL_DOWNLOAD_ACTIVE = args.active;
+          if (!MODEL_DOWNLOAD_ACTIVE) displayProgress({ percent: 100, text: "" });
+          break;
+        }
+        case "model-download-cancelled": {
+          MODEL_DOWNLOAD_ACTIVE = false;
+          if (args.restoredModel && config.selectedModel !== args.restoredModel) {
+            config.selectedModel = args.restoredModel;
+            document.getElementById("model-to-use").value = args.restoredModel;
+            handleModelChange(args.restoredModel, false);
+            updatePrefs("config.json", config);
+          }
+          displayProgress({ percent: 100, text: "" });
+          generateToast({ message: "cancelled" });
+          break;
+        }
+        case "model-load-failed": {
+          MODEL_DOWNLOAD_ACTIVE = false;
+          DOM.loadingScreen.classList.add("d-none");
+          APPLICATION_LOADED = true;
+          if (args.restoredModel && config.selectedModel !== args.restoredModel) {
+            config.selectedModel = args.restoredModel;
+            document.getElementById("model-to-use").value = args.restoredModel;
+            handleModelChange(args.restoredModel, false);
+            updatePrefs("config.json", config);
+          }
+          displayProgress({ percent: 100, text: "" });
           break;
         }
         case "current-file-week": {
@@ -2956,6 +3056,10 @@ const setUpWorkerMessaging = () => {
           readLabels({labelFile});
           break;
         }
+        case "model-assets-path": {
+          birdnetPlusLabelsPath = args.model === "birdnet+" ? args.path : null;
+          break;
+        }
         case "location-list": {
           LOCATIONS = args.data;
           locationID = args.currentLocation || locationID;
@@ -3023,8 +3127,11 @@ const setUpWorkerMessaging = () => {
           break;
         }
         case "no-onnx-gpu": {
-          config.models.birdnet3.backend = 'tensorflow';
-          if (config.selectedModel === 'birdnet3') document.getElementById('tensorflow').click()
+          const coreMLModel = isCoreMLBirdNETPlus(config.selectedModel);
+          if (!coreMLModel) config.models['birdnet+'].backend = 'tensorflow';
+          if (['birdnet+'].includes(config.selectedModel) && !coreMLModel) {
+            document.getElementById('tensorflow').click();
+          }
           updatePrefs('config.json', config)
           console.info("Onnx GPU not available:", DIAGNOSTICS["GPUs"])
           break;
@@ -3041,13 +3148,14 @@ const setUpWorkerMessaging = () => {
         case "tfjs-node": {
           // Have we gone from a no-node setting to a node one?
           const changedEnv = config.hasNode !== args.hasNode;
-          if ((changedEnv || !STATE.isMember) && args.hasNode) {
+          const coreMLModel = isCoreMLBirdNETPlus(config.selectedModel);
+          if (!coreMLModel && (changedEnv || !STATE.isMember) && args.hasNode) {
             // If not using tensorflow, switch to the tensorflow backend because this faster under Node
             config.models[config.selectedModel].backend !== "tensorflow" &&
               handleBackendChange("tensorflow");
           }
           config.hasNode = args.hasNode;
-          if (!config.hasNode && config.models[config.selectedModel].backend !== "webgpu") {
+          if (!coreMLModel && !config.hasNode && config.models[config.selectedModel].backend !== "webgpu") {
             // No node? Not using webgpu? Force webgpu
             handleBackendChange("webgpu");
             console.warn("tfjs-node could not be loaded, CPU is:", DIAGNOSTICS["CPU"]);
@@ -3129,14 +3237,14 @@ function removeOpenFile(file) {
 }
 
 /**
- * Return the bundled multilingual BirdNET3 label CSV.
+ * Return the multilingual label CSV for the selected BirdNET model.
  *
  * @param {string} locale - Reserved for callers selecting a locale; the CSV contains all locales.
- * @returns {string} Path to the bundled label CSV.
+ * @returns {string} Path to the label CSV.
  */
 
 const getLabelFile = () => {
-    return p.join(dirname, "BirdNET3/BirdNET3_geomodel_labels.csv");
+    return p.join(dirname, "BirdNET3", "BirdNET+_V3.0_Global_12K_Labels.csv");
 }
 /**
  * Display regions for detections that fall within the current spectrogram window.
@@ -3525,6 +3633,12 @@ window.addEventListener("resize", function () {
  * @param {KeyboardEvent} e - The keydown event.
  */
 function handleKeyDownDeBounce(e) {
+  if (e.key === "Escape" && MODEL_DOWNLOAD_ACTIVE) {
+    e.preventDefault();
+    e.stopPropagation();
+    handleKeyDown(e);
+    return;
+  }
   const el = e.target;
   if (['range','checkbox','radio','button','submit'].includes(el.type)) {
       e.stopPropagation();
@@ -3719,11 +3833,12 @@ const updateModelIcon = (model) => {
     case 'birdnet':
       title = "BirdNET";
       break;
+    case 'birdnet+':
     case 'birdnet3':
-      title = "BirdNET+ (preview 3.1)";
+      title = model === 'birdnet3' ? "BirdNET3 (preview 3.1)" : "BirdNET+";
       model = 'birdnet';
       showVersion3 = true;
-      break;      
+      break;
     case 'chirpity':
       title = "Nocmig";
       break;
@@ -3797,16 +3912,20 @@ DOM.customListSelector.addEventListener("click", async () => {
  * Request that the analysis worker load the currently configured model.
  */
 const loadModel = () => {
+  cancelPendingAnalysisRequest();
   PREDICTING = false;
   modelReady = false;
   t0_warmup = Date.now();
   const {selectedModel, warmup} = config;
-  const backend = isTestEnv ? 'tensorflow' : config.models[selectedModel].backend;
+  enforceCoreMLSettings(selectedModel);
+  const backend = isTestEnv && !isCoreMLBirdNETPlus(selectedModel)
+    ? 'tensorflow'
+    : config.models[selectedModel].backend;
   const modelPath = config.models[selectedModel].modelPath;
   worker.postMessage({
     action: "load-model",
     model: selectedModel,
-    batchSize: config[backend].batchSize,
+    batchSize: isCoreMLBirdNETPlus(selectedModel) ? 16 : config[backend].batchSize,
     warmup,
     threads: config[backend].threads,
     backend,
@@ -3844,7 +3963,10 @@ const handleModelChange = async (model, reload = true) => {
  */
 const handleBackendChange = (backend) => {
   backend = backend instanceof Event ? backend.target.value : backend;
-  config.models[config.selectedModel].backend = backend;
+  const model = config.selectedModel;
+  enforceCoreMLSettings(model);
+  if (isCoreMLBirdNETPlus(model)) backend = "webgpu";
+  config.models[model].backend = backend;
   const backendEL = document.getElementById(backend);
   backendEL.checked = true;
   if (backend === "webgpu") {
@@ -3857,8 +3979,11 @@ const handleBackendChange = (backend) => {
     }
   }
   // Update threads and batch Size in UI
-  config.models[config.selectedModel][backend].threads ??= DIAGNOSTICS['Physical Cores'] || 2;
-  const {threads, batchSize} = config.models[config.selectedModel][backend];
+  config.models[model][backend].threads ??= DIAGNOSTICS['Physical Cores'] || 2;
+  const modelSettings = config.models[model][backend];
+  const batchSize = isCoreMLBirdNETPlus(model) ? 16 : modelSettings.batchSize;
+  modelSettings.batchSize = batchSize;
+  const {threads} = modelSettings;
   config[backend] = { ...config[backend], threads, batchSize };
   DOM.threadSlider.value = threads;
   DOM.numberOfThreads.textContent = threads;
@@ -4762,8 +4887,15 @@ async function renderResult({
     } = result;
     let model = result.model;
     const isBatpack = /batpack/i.test(model ?? "");
-    const isBN3 = model === "birdnet3";
+    const isBN3 = /birdnet.+/i.test(model ?? "");
     let bn3Badge = '';
+
+    const modelName = isBatpack
+      ? "Bats"
+      : config.models[model]
+      ? utils.escapeHTML(config.models[model].displayName)
+      : model === 'birdnet3' ? 'BirdNET+ (preview 3.1)' : 'User';
+
     if (isBN3) {
       model = model.slice(0, -1);
       bn3Badge = '<span class="position-absolute top-0 start-100 translate-middle badge rounded-pill text-dark fs-5 p-0">+</span>';
@@ -4774,11 +4906,6 @@ async function renderResult({
         ? model
         : 'custom';
 
-    const modelName = isBatpack
-      ? "Bats"
-      : config.models[model]
-      ? utils.escapeHTML(config.models[model].displayName)
-      : 'User';
     const dayNight = isDaylight ? "daytime" : "nighttime";
     const commentHTML = comment
       ? `<span title="${comment.replaceAll(
@@ -5217,8 +5344,8 @@ const populateSpeciesModal = async ({included, excluded, place}) => {
   }
   const includedList = generateBirdIDList(included);
   const internalModel = config.selectedModel;
-  const classes = ["birdnet3","perch v2"].includes(internalModel) ? config.detect.classes.join(', ') : "";
-  const classesText = ["birdnet3","perch v2"].includes(internalModel) && ["nocturnal", "location", "birds"].includes(config.list) 
+  const classes = ["birdnet+", "perch v2"].includes(internalModel) ? config.detect.classes.join(', ') : "";
+  const classesText = ["birdnet+", "perch v2"].includes(internalModel) && ["nocturnal", "location", "birds"].includes(config.list) 
     ? utils.interpolate(i18.classesText, { classes: classes }) : "";
   const depending =
     config.useWeek &&
@@ -5452,7 +5579,7 @@ function filterResults({
  * Disable thread selection for ONNX models using WebGPU.
  */
 const updateThreadsSlider = () => {
-  const isOnnx = ['perch v2', 'birdnet3'].includes(config.selectedModel);
+  const isOnnx = ['perch v2', 'birdnet+'].includes(config.selectedModel);
   const isGPU = config.models[config.selectedModel].backend === 'webgpu';
   DOM.threadSlider.disabled = isOnnx && isGPU;
 }
@@ -5461,6 +5588,9 @@ const updateThreadsSlider = () => {
  * Update model-specific settings visibility and availability for the active platform and backend.
  */
 const modelSettingsDisplay = () => {
+  const model = config.selectedModel;
+  const coreMLModel = isCoreMLBirdNETPlus(model);
+  enforceCoreMLSettings(model);
   // Sets system options according to model or machine capabilities
   // cf. setListUIState
   const chirpityOnly = document.querySelectorAll(
@@ -5499,20 +5629,28 @@ const modelSettingsDisplay = () => {
     });
   }
   // Hide threads slider for Onnx models
-  const model = config.selectedModel;
   const backend = config.models[model].backend;
-  const onnxGPU = ['birdnet3', 'perch v2'].includes(model) && backend === 'webgpu';
+  const onnxGPU = ['birdnet+', 'perch v2'].includes(model) && backend === 'webgpu';
   notOnnx.forEach((element) => element.classList.toggle("d-none", onnxGPU));
 
   const noMac = document.querySelectorAll(".no-mac");
   isMac && noMac.forEach((element) => element.classList.add("d-none"));
   const nodeOnly = document.querySelectorAll(".node-only");
   nodeOnly.forEach((element) => element.classList.toggle("d-none", !config.hasNode));
+  document.querySelectorAll(".coreml-backend-settings").forEach((element) => {
+    element.classList.toggle("d-none", coreMLModel || !config.hasNode);
+  });
+  document.querySelectorAll(".coreml-batch-size-settings").forEach((element) => {
+    element.classList.toggle("d-none", coreMLModel);
+  });
   // Hide train unless BirdNET (and a member)
   const blockTrain = config.selectedModel !== 'birdnet' || ! STATE.isMember;
   DOM.trainNav.classList.toggle('disabled', blockTrain);
   updateThreadsSlider();
-  DOM.windowSize.classList.toggle('d-none', config.selectedModel !== 'birdnet3');
+  DOM.windowSize.classList.toggle(
+    'd-none',
+    coreMLModel || !['birdnet+'].includes(model)
+  );
   setClassesUIState();
 };
 
@@ -5520,7 +5658,7 @@ const modelSettingsDisplay = () => {
  * Show taxonomic-class filters only for supported model and list combinations.
  */
 const setClassesUIState = () => {
-  const showClasses = ["birdnet3", "perch v2"].includes(config.selectedModel) 
+  const showClasses = ["birdnet+", "perch v2"].includes(config.selectedModel) 
     && ["location", "birds"].includes(config.list);
   DOM.classes.classList.toggle('d-none', !showClasses);
 }
@@ -6083,6 +6221,11 @@ document.addEventListener("input", (e) =>{
       break;
     }
     case "window-size-slider": {
+      if (isCoreMLBirdNETPlus(config.selectedModel)) {
+        DOM.windowSizeSlider.value = 3;
+        DOM.windowSizeValue.textContent = "3";
+        break;
+      }
       DOM.windowSizeValue.textContent = DOM.windowSizeSlider.value;
       break;
     }    
@@ -7037,7 +7180,8 @@ function changeSettingsMode(target) {
  */
 function showDBLocation(location) {
   document.getElementById('database-display')?.remove();
-  if (location) {
+  // Don't display the database location if it's not set or doesn't exist
+  if (location && fs.existsSync(location)) {
     const dbLocation = location.split(/[\\/]/).pop();
     const span = document.createElement("span");
     span.id = "database-display";
@@ -7423,10 +7567,16 @@ document.addEventListener("change", async function (e) {
           break;
         }
         case "window-size-slider": {
+          if (isCoreMLBirdNETPlus(config.selectedModel)) {
+            DOM.windowSizeSlider.value = 3;
+            DOM.windowSizeValue.textContent = "3";
+            break;
+          }
           // change window size
           DOM.windowSizeValue.textContent = DOM.windowSizeSlider.value;
           const windowSize = DOM.windowSizeSlider.valueAsNumber;
-          config.models['birdnet3'].windowSize = windowSize;
+          const selectedModel = config.selectedModel;
+          config.models[selectedModel].windowSize = windowSize;
           worker.postMessage({
             action: "change-window-size",
             windowSize,
@@ -7434,6 +7584,11 @@ document.addEventListener("change", async function (e) {
           break;
         }        
         case "batch-size": {
+          if (isCoreMLBirdNETPlus(config.selectedModel)) {
+            DOM.batchSizeSlider.value = 16;
+            DOM.batchSizeValue.textContent = "16";
+            break;
+          }
           DOM.batchSizeValue.textContent = DOM.batchSizeSlider.value;
           // get backend
           const backend = config.models[config.selectedModel].backend;
@@ -8406,6 +8561,15 @@ function generateToast({
   // i18n
   const i18 = i18n.get(i18n.Toasts);
   loadingFiles({hide:true})
+  if (message === "saveBlocked") {
+    const saveErrorVariables = variables || {};
+    variables = {
+      ...saveErrorVariables,
+      filePath: utils.escapeHTML(String(saveErrorVariables.filePath ?? "")),
+      readableError: i18[saveErrorVariables.readableError] || i18.saveBlockedUnknown,
+      errorMessage: utils.escapeHTML(String(saveErrorVariables.errorMessage ?? "")),
+    };
+  }
   if (message === "noFile") {
     // Alow further interactions!!
     STATE.currentFile && (STATE.fileLoaded = true);
@@ -9201,12 +9365,16 @@ document.addEventListener("labelsUpdated", (e) => {
     STATE.tagsList = STATE.tagsList.filter((item) => item.name !== deleted);
   } else {
     // Find the new or renamed tag
-    const alteredOrNew = tagObjects.find(
+    const changedIndex = tagObjects.findIndex(
       (tag) => !STATE.tagsList.find((t) => t.name === tag.name)
     );
-    STATE.tagsList = tags;
+    const alteredOrNew = tagObjects[changedIndex];
+    if (alteredOrNew) {
+      const previousTag = STATE.tagsList[changedIndex];
+      if (previousTag) alteredOrNew.oldName = previousTag.name;
+    }
     config.debug && console.log("Tag updated:", alteredOrNew);
-    worker.postMessage({ action: "update-tag", alteredOrNew });
+    if (alteredOrNew) worker.postMessage({ action: "update-tag", alteredOrNew });
   }
   config.debug && console.log("Tags list:", STATE.tagsList);
 });
@@ -9434,89 +9602,44 @@ document.addEventListener("filter-labels", (e) => {
 /**
  * Rebuild a model selector from configuration.
  *
- * Custom-only selectors exclude bundled models. The main selector includes all
- * models but disables BirdNET3 for non-members.
+ * Custom-only selectors exclude bundled models and keep local models selectable
+ * for removal. The main selector disables database-only models.
  *
  * @param {boolean} customOnly - Whether to populate only custom models.
  */
 async function updateModelOptions(customOnly){
   const dbModels = await utils.requestFromWorker(worker, "get-models");
+  const allModels = [...new Set([
+    ...Object.keys(config.models),
+    ...dbModels
+  ])];
   const formElement = customOnly ? 'custom-models' : 'model-to-use';
   const select = document.getElementById(formElement);
   // Update the model selector options
   select.replaceChildren();
   // Add options
-  const builtInModels = ['nocmig', 'chirpity', 'birdnet', 'birdnet3'];
-  const modelOptions = Object.fromEntries(
-    Object.entries(config.models).filter(([model]) =>
-      (builtInModels.includes(model) || dbModels.includes(model)) &&
-      (!customOnly || !builtInModels.includes(model))
-    )
+  const freeModels = ['nocmig', 'chirpity', 'birdnet'];
+  const modelOptions = allModels.filter(model =>
+    !customOnly || !freeModels.includes(model)
   );
-  // Add new options from the object
-  for (const [model, opt] of Object.entries(modelOptions)) {
+  // Add new options from the list
+  for (const model of modelOptions) {
+    if (model ==='user' || (model === 'birdnet3' && !customOnly)) continue;
+
     const option = document.createElement('option');
     option.value = model;
-    option.disabled = model === 'birdnet3' && !STATE.isMember; // Disable birdnet3 if not a member
-    option.textContent = opt.displayName;
+    option.disabled = !customOnly && (
+      !Object.hasOwn(config.models, model) ||
+      (!freeModels.includes(model) && !STATE.isMember)
+    );
+    // Get the display name from config.models where available
+    option.textContent = config.models[model]?.displayName ?? model;
+
     select.appendChild(option);
   }
   customOnly || (select.value = config.selectedModel)
 }
 
-/**
- * Checks GitHub for a newer release of the Intel Mac build and, if one exists, shows an in-app update alert.
- *
- * Performs the check at most once per day; when a newer release is detected it appends a warning alert to the
- * "updateAlert" element, records an analytics event, updates config.lastUpdateCheck, and persists the config.
- */
-
-function checkForIntelMacUpdates() {
-  // Do this at most daily
-  const latestCheck = Date.now();
-  const checkDue = latestCheck - config.lastUpdateCheck > 86_400_000;
-  if (checkDue) {
-    fetch(
-      "https://api.github.com/repos/Mattk70/Chirpity-Electron/releases/latest"
-    )
-      .then((response) => response.json())
-      .then((data) => {
-        const latestVersion = data.tag_name;
-        const latest = parseSemVer(latestVersion);
-        const current = parseSemVer(VERSION);
-
-        if (isNewVersion(latest, current)) {
-          const alertPlaceholder = document.getElementById("updateAlert");
-          const alert = (message, type) => {
-            const wrapper = document.createElement("div");
-            wrapper.innerHTML = [
-              `<div class="alert alert-${type} alert-dismissible" role="alert">`,
-              `   <div>${message}</div>`,
-              '   <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>',
-              "</div>",
-            ].join("");
-            alertPlaceholder.append(wrapper);
-          };
-          const link = `<a href="https://chirpity.net?fromVersion=${VERSION}" target="_blank">`;
-          const message = utils.interpolate(i18n.get(i18n.UpdateMessage), {
-            link: link,
-          });
-          alert(
-            `<svg class="bi flex-shrink-0 me-2" width="20" height="20" role="img" aria-label="Info:"><use xlink:href="#info-fill"/></svg>${message}`,
-            "warning"
-          );
-          trackEvent(
-            {uuid:config.UUID, event: "Update message", action: `From ${VERSION}`, name: `To: ${latestVersion}`, version: VERSION}
-          );
-        }
-        config.lastUpdateCheck = latestCheck;
-        updatePrefs("config.json", config);
-      })
-      .catch((error) => {
-        console.warn("Error checking for updates:", error);
-      });
-  }
-}
 
 // async function getIUCNStatus(sname = "Anser anser") {
 //   if (!Object.keys(STATE.IUCNcache).length) {

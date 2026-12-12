@@ -47,7 +47,8 @@ function normaliseModels(models = {}, defaultModels = {}) {
 }
 
 /**
- * Aligns a configuration object to the shape and keys of a default configuration.
+ * Aligns a configuration object to the shape and keys of a default configuration,
+ * migrating legacy BirdNET3 selections and model settings to BirdNET+.
  *
  * Mutates `config` in place by removing keys not present in `defaultConfig` and ensuring
  * every key in `defaultConfig` exists in `config`. Arrays are merged with the default
@@ -60,6 +61,24 @@ function normaliseModels(models = {}, defaultModels = {}) {
  * @param {Object} defaultConfig - Reference configuration whose structure and keys should be enforced.
  */
 function syncConfig(config, defaultConfig) {
+  if (config.selectedModel === "birdnet3") {
+    config.selectedModel = "birdnet+";
+  }
+  if (config.models?.birdnet3) {
+    const legacyModel = config.models.birdnet3;
+    const currentModel = config.models["birdnet+"] ?? {};
+    config.models["birdnet+"] = {
+      ...currentModel,
+      ...legacyModel,
+      ...(defaultConfig.models?.["birdnet+"]?.displayName
+        ? { displayName: defaultConfig.models["birdnet+"].displayName }
+        : {}),
+      webgpu: { ...currentModel.webgpu, ...legacyModel.webgpu },
+      tensorflow: { ...currentModel.tensorflow, ...legacyModel.tensorflow },
+    };
+    delete config.models.birdnet3;
+  }
+
   // First, remove keys from config that are not in defaultConfig
   Object.keys(config).forEach((key) => {
     if (!(key in defaultConfig)) {
@@ -344,10 +363,10 @@ function requestFromWorker(worker, action, payload = {}, timeout = 15_000) {
  * The check function is evaluated every 10 milliseconds, up to 250 times.
  *
  * @param {Function} checkFn - A function that is repeatedly called until it returns a truthy value.
+ * @param {number} [maxRetries=250] - The maximum number of times to call checkFn before resolving the Promise.
  * @returns {Promise<void>} Resolves when {@link checkFn} returns a truthy value or after the maximum retries.
  */
-function waitFor(checkFn) {
-  let maxRetries = 250;
+function waitFor(checkFn, maxRetries = 250) {
   let retryCount = 0;
   return new Promise((resolve) => {
     let interval = setInterval(() => {
@@ -361,7 +380,7 @@ function waitFor(checkFn) {
   });
 }
 
-// Not Harlem, but Fisher-Yates shuffle - used for xc call selection
+// Fisher-Yates shuffle - used for xc call selection
 function shuffle(array) {
   for (let i = array.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));

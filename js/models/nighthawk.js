@@ -41,9 +41,19 @@ onmessage = async (e) => {
         DEBUG && console.log(`Using backend: ${backend}`);
         backend === "webgpu" && require("@tensorflow/tfjs-backend-webgpu");
         let labels;
-        const labelFile =  path.join(appPath, 'labels.txt');
-        const fileContents = fs.readFileSync(labelFile, 'utf-8');
-        labels = fileContents.trim().split(/\r?\n/);
+        try {
+          const labelFile = path.join(appPath, 'labels.txt');
+          const fileContents = fs.readFileSync(labelFile, 'utf-8');
+          labels = fileContents.trim().split(/\r?\n/);
+        } catch (error) {
+          console.error("Error loading model labels:", error);
+          postMessage({
+            message: "model-error",
+            error,
+            worker,
+          });
+          break;
+        }
         DEBUG &&
           console.log(
             `Model received load instruction. Using batch size ${batch}`

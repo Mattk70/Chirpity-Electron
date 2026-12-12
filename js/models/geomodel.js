@@ -22,6 +22,7 @@ try {
 }
 async function supportsWebGPUFloat16() {
   if (!navigator.gpu) return false;
+  if (process.platform === "linux" ) return true
   try {
     const adapter = await navigator.gpu.requestAdapter();
     return !!adapter?.features.has("shader-f16");
@@ -29,6 +30,7 @@ async function supportsWebGPUFloat16() {
     return false;
   }
 }
+
 
 const { NEW_TO_OLD_TAXONOMY } = require("../utils/new_to_old_taxonomy.js");
 
@@ -43,9 +45,10 @@ let DEBUG = false;
  *
  * @returns {string[]} Labels formatted as `scientific_common_class`.
  */
-function getBN3Labels() {
-  const labelFile = path.join(__dirname, "..", "..", "BirdNET3",
-         "BirdNET3_geomodel_labels.csv");
+function getLabels(model, modelPath) {
+  const labelFile = modelPath 
+    ? path.join(modelPath, "BirdNET+_V3.0_Global_12K_Labels.csv") 
+    : path.join(__dirname, "BirdNET3", "BirdNET+_V3.0_Global_12K_Labels.csv");
   const fileContents = fs.readFileSync(labelFile, "utf8");
   return fileContents
     .trim()
@@ -56,11 +59,10 @@ function getBN3Labels() {
       return `${sci_name}_${com_name}_${class_name}`;
     });
 }
-const BIRDNET3_LABELS = getBN3Labels();
-DEBUG && console.log(BIRDNET3_LABELS.length, "labels loaded from BirdNET3 label file");
-
 //GLOBALS
 let listModel;
+let birdnetPlusLabelsPath;
+let birdnetPlusLabels;
 
 const NOT_BIRDS = [
   "Acris crepitans", // Northern Cricket Frog
@@ -164,7 +166,7 @@ const NOT_BIRDS = [
   "Water Drops", // Water Drops
 ];
 
-const geomodelLabelFile = path.resolve(__dirname, '../../BirdNET3/BirdNET+_Geomodel_V3.0.3_Global_12K_Labels.txt');
+const geomodelLabelFile = path.resolve(__dirname, '../../BirdNET3/BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt');
 
 
 
@@ -251,9 +253,9 @@ onmessage = async (e) => {
         listModel.model = model;
         listModel.classes = classes?.length ? classes : ['Aves'];
         const perch = model === "perch v2";
-        const birdnet3 = model === "birdnet3";
+        const birdnetPlus = model === "birdnet+";
         listModel.perch = perch;
-        listModel.birdnet3 = birdnet3;
+        listModel.birdnetPlus = birdnetPlus;
         listModel.splitChar = perch ? /[~,]/ : /[_,]/;
         if (perch) {
           PERCH_LABELS ??= loadLabels(path.join(modelPath, 'labels.txt'));
@@ -265,8 +267,12 @@ onmessage = async (e) => {
           } else {
             listModel.labels = PERCH_LABELS;
           }
-        } else if (birdnet3) {
-          listModel.labels = BIRDNET3_LABELS;
+        } else if (birdnetPlus) {
+          if (birdnetPlusLabelsPath !== modelPath) {
+            birdnetPlusLabels = getLabels('birdnet+', modelPath);
+            birdnetPlusLabelsPath = modelPath;
+          }
+          listModel.labels = birdnetPlusLabels;
         } else {
           listModel.labels = labels;
         }
@@ -305,7 +311,7 @@ onmessage = async (e) => {
  */
 class Model {
   /**
-   * @param {string} appPath - Path to the BirdNET3 geographic model.
+   * @param {string} appPath - Path to the BirdNET geographic model.
    */
   constructor(appPath) {
     this.model_loaded = false;
@@ -324,7 +330,7 @@ class Model {
     * @returns {Promise<boolean>} Whether the inference session and geographic labels are ready.
    */
   async loadModel(forceCPU) {
-    if (!ort) return 
+    if (!ort) return;
     const supportsF16 = await supportsWebGPUFloat16();
     supportsF16 || postMessage({ message: "no-onnx-gpu" });
     const providers = forceCPU || !supportsF16
@@ -340,6 +346,7 @@ class Model {
       executionMode: 'parallel',
       enableCpuMemArena: true,
       preferredOutputLocation,
+      // logSeverityLevel: 1
     };
     session = null;
     try {
@@ -455,11 +462,11 @@ class Model {
           const latin = this.mdata_labels[index].split("~")[0];
           // Translate new-taxonomy name -> old-taxonomy name, if it was renamed.
           // If it's not in the map, the name is unchanged between the two lists.
-          const oldLatin = !['birdnet3', 'perch v2'].includes(model) ? NEW_TO_OLD_TAXONOMY[latin] || latin : latin;
+          const oldLatin = !['birdnet+', 'perch v2'].includes(model) ? NEW_TO_OLD_TAXONOMY[latin] || latin : latin;
           // Use the reduce() method to accumulate the indices of species containing the latin name
           const foundIndices = this.labels.reduce(
             (indices, element, index) => {
-              const latinName = this.getFirstElement(element)
+              const latinName = this.getFirstElement(element);
               if (latinName === oldLatin) indices.push(index);
               return indices;
             },
@@ -467,8 +474,8 @@ class Model {
           );
           const classes = listModel.classes;
           foundIndices.forEach((index) => {
-            // Exclude unselected classes for birdnet3 & perch
-            if (["birdnet3", "perch v2"].includes(model) && !classes.some(cls => this.labels[index].includes(cls))) return;
+            // Exclude unselected classes for birdnet+ & perch
+            if (["birdnet+", "perch v2"].includes(model) && !classes.some(cls => this.labels[index].includes(cls))) return;
             includedIDs.push(index + 1);
             count++;
             DEBUG &&
@@ -493,7 +500,7 @@ class Model {
         let item = this.labels[i];
         const itemList = item.split(/[_,]/);
         let [latin, common, cls] = itemList;
-        if (this.birdnet3){
+        if (this.birdnetPlus){
           if (!this.classes.includes(cls)) continue;
           latin = NEW_TO_OLD_TAXONOMY[latin] || latin;
           item = `${latin},${common}`;
@@ -575,8 +582,8 @@ class Model {
             // None type means exclude these labels
             if (listType === "None") return label.indexOf(list) === -1 ? index + 1 : null;
             return label.indexOf(list) !== -1 ? index + 1 : null;
-          } else if (this.perch ||this.birdnet3) { // TODO: not working
-            // Exclude unselected classes for birdnet3
+          } else if (this.perch || this.birdnetPlus) { // TODO: not working
+            // Exclude unselected classes for birdnet+
             if (!this.classes.some(cls => this.labels[index].includes(cls))) return;
             return index + 1;
           } else {
@@ -588,7 +595,7 @@ class Model {
         .filter((index) => index !== null);
       DEBUG && console.log("filtering took", Date.now() - t0, "ms");
     }
-    DEBUG && console.log(`List creation took ${Date.now() - t0} ms`)
+    console.log(`List creation took ${Date.now() - t0} ms`)
     return [includedIDs.sort((a, b) => a - b), messages];
   }
 
@@ -622,7 +629,7 @@ class Model {
 async function _init_() {
   DEBUG && console.log(`List generating model received load instruction.`);
   listModel = new Model( path.resolve(
-      __dirname, "../../BirdNET3/BirdNET+_Geomodel_V3.0.3_Global_12K_FP16.onnx"
+      __dirname, "../../BirdNET3/BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
     ).replace('app.asar', 'app.asar.unpacked'));
 
   const loaded = await listModel.loadModel();

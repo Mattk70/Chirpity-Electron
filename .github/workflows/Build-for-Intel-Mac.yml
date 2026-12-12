@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - 'Development'
-      - 'coreml2'
+      - 'birdnet3-removed'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -128,25 +128,29 @@ jobs:
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
+        with: 
+          node-version: '24.19.0'
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.14
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.14.x'
 
       - name: Verify model files exist
         run: |
-          if [ ! -f "./BirdNET3/BirdNET+_Geomodel_V3.0.3_Global_12K_FP16.onnx" ]; then
-            echo "❌ ONNX model file not found - BirdNET+_Geomodel_V3.0.3_Global_12K_FP16.onnx"
+          if [ ! -f "./BirdNET3/BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx" ]; then
+            echo "❌ ONNX model file not found - BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
             exit 1
           fi
           
       - name: Install dependencies
         run: |
           npm install
-          # Lock onnxruntime-node to 1.23.2 – 1.24.1 has build issues on Intel Mac
-          npm install onnxruntime-node@1.23.2 --no-save
-
+          # Copy self-built onnxruntime-node bindings (from build/onnxruntime/node)  
+          # The build is 1.31.1 and has only cpu and webgpu providers enabled, which is sufficient for Chirpity.
+          # N.B. libiconv.2.dylib has to be included in the app bundle for onnxruntime-node to work on macOS.
+          mkdir -p ./node_modules/onnxruntime-node/bin/napi-v6/darwin/x64
+          cp -R ./build/onnxruntime/node/. ./node_modules/onnxruntime-node/bin/napi-v6/darwin/x64
       - name: Set platform env vars for ffmpeg
         shell: bash
         run: |
@@ -166,7 +170,45 @@ jobs:
             ./node_modules/@easepick/bundle/dist/index.umd.js
           rm -f ./node_modules/@easepick/bundle/dist/index.umd.js.bak
 
+      - name: Patch isbinaryfile for macOS signing
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("node_modules/@electron/osx-sign/node_modules/isbinaryfile/lib/index.js")
+          source = path.read_text()
 
+          old = """next(len) {
+                  const n = new Array();
+                  for (let i = 0; i < len; i++) {
+                      n[i] = this.nextByte();
+                  }
+                  return n;
+              }"""
+
+          new = """next(len) {
+                  const n = [];
+
+                  if (!Number.isSafeInteger(len) ||
+                      len < 0 ||
+                      len > this.fileBuffer.length - this.offset) {
+                      this.error = true;
+                      return n;
+                  }
+
+                  for (let i = 0; i < len; i++) {
+                      n[i] = this.nextByte();
+                  }
+                  return n;
+              }"""
+
+          if new in source:
+              print("isbinaryfile already patched")
+          elif old in source:
+              path.write_text(source.replace(old, new, 1))
+              print("Patched isbinaryfile")
+          else:
+              raise SystemExit("Could not find expected isbinaryfile code; refusing to continue")
+          PY
       - name: Switch tracking to production ID
         shell: bash
         run: |

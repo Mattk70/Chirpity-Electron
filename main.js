@@ -16,12 +16,14 @@ const {
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("force-high-performance-gpu");
 app.commandLine.appendSwitch("xdg-portal-required-version", "4");
+app.commandLine.appendSwitch("enable-unsafe-webgpu");
 
 const isX11 = process.platform === 'linux' && !!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 if (isX11) {
-  // WebGPU flags needed for Linux
-  app.commandLine.appendSwitch("enable-unsafe-webgpu");
-  app.commandLine.appendSwitch("enable-features", "Vulkan");
+  // WebGPU flags needed for X11, see https://github.com/gpuweb/gpuweb/wiki/Implementation-Status
+  app.commandLine.appendSwitch("enable-features", "Vulkan,VulkanFromANGLE");
+  app.commandLine.appendSwitch("ozone-platform", "x11");
+  app.commandLine.appendSwitch("use-angle", "vulkan");
 }
 process.env["TF_ENABLE_ONEDNN_OPTS"] = "1";
 
@@ -480,7 +482,7 @@ async function createWindow() {
   mainWindow.setMenuBarVisibility(!!process.env.CI);
 
   // and load the index.html of the app.
-  mainWindow.loadFile("index.html");
+  mainWindow.loadFile(path.join(__dirname, "index.html"));
 
   mainWindow.once("ready-to-show", () => {
     mainWindow.show();
@@ -531,7 +533,7 @@ async function createWorker() {
   // Track window state
   mainWindowStateKeeper.track(workerWindow);
   workerWindow.setIcon(__dirname + "/img/icon/icon.png");
-  await workerWindow.loadFile("worker.html");
+  await workerWindow.loadFile(path.join(__dirname, "worker.html"));
 
   workerWindow.on("closed", () => {
     workerWindow = undefined;
@@ -566,6 +568,7 @@ if (!gotTheLock) {
 
 // This method will be called when Electron has finished loading
 app.whenReady().then(async () => {
+  console.log("App is ready, resources path is ", process.resourcesPath);
   // Update the userData path for portable app
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     app.setPath(

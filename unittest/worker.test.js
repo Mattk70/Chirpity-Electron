@@ -11,6 +11,10 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
+const os = require('os');
+const { EventEmitter } = require('node:events');
+const { pipeline } = require('node:stream/promises');
+const tar = require('tar');
 
 // Colors for terminal output
 const colors = {
@@ -64,7 +68,7 @@ test('worker.js file exists', () => {
 let workerContent = '';
 
 test('file is not empty', () => {
-  workerContent = fs.readFileSync(workerPath, 'utf-8');
+  workerContent = fs.readFileSync(workerPath, 'utf-8').replace(/\r\n/g, '\n');
   assert.ok(workerContent.length > 0, 'worker.js file should not be empty');
 });
 
@@ -210,6 +214,18 @@ async function runBufferToAudioScenario({
   return { recorded, fsStub, pathStub, samePath };
 }
 
+function getSaveExportFunctions(writeToPath, alerts) {
+  const start = workerContent.indexOf('function reportSaveError(');
+  const end = workerContent.indexOf('/**\n * Export detection or summary records', start);
+  assert.ok(start >= 0 && end > start, 'Worker should define save error and Audacity export functions');
+  const source = workerContent.slice(start, end);
+  return vm.runInNewContext(`${source}\n({ reportSaveError, exportAudacity });`, {
+    require: () => ({ writeToPath }),
+    generateAlert: (alert) => alerts.push(alert),
+    p: path,
+  });
+}
+
 test('bufferToAudio resolves input and destination before ffmpeg starts', async () => {
   const calls = [];
   const result = await runBufferToAudioScenario({
@@ -244,6 +260,102 @@ test('same-path exports render to a temp file and then replace the destination',
   assert.strictEqual(renameCalls[1][0].startsWith('/tmp/.'), true, 'temp export should be placed in the temp directory');
   assert.strictEqual(renameCalls[1][1], '/real/source.wav', 'temp output should be moved into the original destination path');
   assert.ok(result.recorded.savedPath.startsWith('/tmp/.'), 'same-path export should save to a temporary destination before final replacement');
+});
+
+test('reports localized save-error reason keys and preserves the actual error', () => {
+  const alerts = [];
+  const { reportSaveError } = getSaveExportFunctions(() => {}, alerts);
+  const errors = [
+    { code: 'EBUSY', message: 'file is locked' },
+    { code: 'ENOSPC', message: 'no space left on device' },
+    { code: 'EIO', message: 'input/output error' },
+  ];
+
+  for (const error of errors) {
+    reportSaveError('/tmp/labels.txt', error);
+  }
+
+  assert.deepStrictEqual(
+    alerts.map(({ variables }) => [variables.readableError, variables.errorMessage]),
+    [
+      ['saveBlockedInUse', 'file is locked'],
+      ['saveBlockedDiskFull', 'no space left on device'],
+      ['saveBlockedUnknown', 'input/output error'],
+    ],
+  );
+});
+
+test('Audacity label writes are sequential and report one aggregate success', async () => {
+  const alerts = [];
+  let activeWrites = 0;
+  let maxActiveWrites = 0;
+  const completedFiles = [];
+  const { exportAudacity } = getSaveExportFunctions((filePath) => {
+    const stream = new EventEmitter();
+    activeWrites++;
+    maxActiveWrites = Math.max(maxActiveWrites, activeWrites);
+    setTimeout(() => {
+      activeWrites--;
+      completedFiles.push(filePath);
+      stream.emit('finish');
+    }, 5);
+    return stream;
+  }, alerts);
+
+  await exportAudacity([
+    { file: '/audio/one.wav', position: 0, end: 1, cname: 'one', score: 900 },
+    { file: '/audio/two.wav', position: 1, end: 2, cname: 'two', score: 800 },
+    { file: '/audio/three.wav', position: 2, end: 3, cname: 'three', score: 700 },
+  ], '/labels');
+
+  assert.strictEqual(maxActiveWrites, 1, 'Only one output stream should be active at a time');
+  assert.strictEqual(completedFiles.length, 3, 'Export should wait for every output stream to finish');
+  assert.deepStrictEqual(
+    alerts.map(({ message, variables }) => [message, variables.number, variables.path]),
+    [['goodAudioExport', 3, '/labels']],
+  );
+});
+
+test('Audacity export stops after disk-full errors and reports the failed path', async () => {
+  const alerts = [];
+  const attemptedFiles = [];
+  const { exportAudacity } = getSaveExportFunctions((filePath) => {
+    attemptedFiles.push(filePath);
+    const stream = new EventEmitter();
+    setImmediate(() => {
+      const error = new Error('no space left on device');
+      error.code = 'ENOSPC';
+      stream.emit('error', error);
+    });
+    return stream;
+  }, alerts);
+
+  await exportAudacity([
+    { file: '/audio/one.wav', position: 0, end: 1, cname: 'one', score: 900 },
+    { file: '/audio/two.wav', position: 1, end: 2, cname: 'two', score: 800 },
+  ], '/labels');
+
+  assert.deepStrictEqual(attemptedFiles, [path.join('/labels', 'one.txt')], 'Disk-full failure should not trigger further writes');
+  assert.strictEqual(alerts.length, 1);
+  assert.strictEqual(alerts[0].message, 'saveBlocked');
+  assert.strictEqual(alerts[0].variables.readableError, 'saveBlockedDiskFull');
+  assert.strictEqual(alerts[0].variables.filePath, path.join('/labels', 'one.txt'));
+  assert.strictEqual(alerts[0].variables.errorMessage, 'no space left on device');
+});
+
+test('all toast locales include localized save-error reasons', () => {
+  const i18nContent = fs.readFileSync(path.join(process.cwd(), 'js', 'utils', 'i18n.js'), 'utf-8');
+  const toastSource = i18nContent.match(/const Toasts = \{[\s\S]*?\n\};/)?.[0];
+  assert.ok(toastSource, 'i18n.js should define the toast translations');
+  const toasts = vm.runInNewContext(`(${toastSource.replace(/^const Toasts = /, '').replace(/;\s*$/, '')})`);
+  const locales = ['da', 'de', 'en', 'es', 'fr', 'ja', 'nl', 'pt', 'ru', 'sv', 'zh'];
+
+  for (const locale of locales) {
+    assert.ok(toasts[locale].saveBlocked.includes('${errorMessage}'), `${locale} should show the write error`);
+    for (const key of ['saveBlockedInUse', 'saveBlockedDiskFull', 'saveBlockedUnknown']) {
+      assert.ok(toasts[locale][key], `${locale} should translate ${key}`);
+    }
+  }
 });
 
 // Test Suite 2: Required Dependencies
@@ -572,6 +684,42 @@ test('handles model deletion', () => {
   assert.ok(/onDeleteModel/.test(workerContent), 'Should have onDeleteModel function');
 });
 
+test('refreshes detected species after successfully deleting files', async () => {
+  const deleteFilesCase = workerContent.match(
+    /case "delete-files": \{([\s\S]*?)\n    \}\n    case "update-files":/
+  )?.[1];
+  assert.ok(deleteFilesCase, 'worker should define the delete-files handler');
+
+  let deleteQuery;
+  let deletedIDs;
+  let speciesRefreshes = 0;
+  const alerts = [];
+  const context = {
+    diskDB: {
+      async runAsync(query, ids) {
+        deleteQuery = query;
+        deletedIDs = ids;
+        return { changes: 2 };
+      },
+    },
+    i18nFiles: { en: ['file removed', 'files removed'] },
+    STATE: { locale: 'en' },
+    getDetectedSpecies: () => speciesRefreshes++,
+    generateAlert: alert => alerts.push(alert),
+    console: { error() {} },
+  };
+  const handleDeleteFiles = vm.runInNewContext(
+    `(async args => { switch ("delete-files") { case "delete-files": { ${deleteFilesCase} } } })`,
+    context
+  );
+
+  await handleDeleteFiles({ fileIDs: [5, '6', 'invalid'] });
+  assert.match(deleteQuery, /DELETE FROM files/);
+  assert.equal(deletedIDs, '[5,6]');
+  assert.equal(speciesRefreshes, 1);
+  assert.equal(alerts[0].message, 'goodFilePurge');
+});
+
 test('tracks model readiness', () => {
   assert.ok(/SEEN_MODEL_READY/.test(workerContent), 'Should track model ready state');
 });
@@ -663,10 +811,6 @@ test('resolves database file paths', () => {
 test('handles file selection ranges', () => {
   assert.ok(/getSelectionRange/.test(workerContent),
             'Should have getSelectionRange function');
-});
-
-test('prepares SQL parameters', () => {
-  assert.ok(/prepParams/.test(workerContent), 'Should have prepParams function');
 });
 
 // Test Suite 17: Filter and Label Management
@@ -868,6 +1012,1171 @@ test('has initial imports at the top of file', () => {
   // Should have initial imports within first 100 lines (allows for lazy loading later)
   assert.ok(firstImportLine >= 0 && firstImportLine < 100,
     'Should have initial imports near the top of the file');
+});
+
+test('downloads BirdNET+ assets before adding its species to the database', () => {
+  const launchStart = workerContent.indexOf('async function onLaunch');
+  const launchEnd = workerContent.indexOf('function checkNewModel', launchStart);
+  const launchSource = workerContent.slice(launchStart, launchEnd);
+  const spawnIndex = launchSource.indexOf('spawnPredictWorkers(model, batchSize, threads)');
+  const assetsReadyIndex = launchSource.indexOf('modelPath = await modelAssetsReady');
+  const databaseIndex = launchSource.indexOf('loadDB(modelPath)');
+  const runtimeReadyIndex = launchSource.lastIndexOf('await modelRuntimeReady');
+
+  assert.ok(launchStart >= 0 && launchEnd > launchStart, 'onLaunch should be defined');
+  assert.ok(spawnIndex >= 0, 'BirdNET+ prediction worker should start the asset download');
+  assert.ok(assetsReadyIndex > spawnIndex, 'onLaunch should wait for downloaded assets');
+  assert.ok(databaseIndex > assetsReadyIndex, 'database species setup should follow the download');
+  assert.ok(runtimeReadyIndex > databaseIndex, 'onLaunch should wait for workers to finish loading');
+
+  const assetReadyStart = workerContent.indexOf('case "model-assets-ready":');
+  const assetReadyEnd = workerContent.indexOf('case "model-download-cancelled":', assetReadyStart);
+  const assetReadyCase = workerContent.slice(assetReadyStart, assetReadyEnd);
+  assert.doesNotMatch(assetReadyCase, /settleModelRuntime/, 'asset delivery must not imply model readiness');
+  assert.match(workerContent, /case "model-ready":[\s\S]*?settleModelRuntime\(\)/);
+  assert.match(workerContent, /case "model-error":[\s\S]*?settleModelRuntime\(error\)/);
+});
+
+test('posts model-error when Nighthawk labels cannot be read', () => {
+  const nighthawkSource = fs.readFileSync(
+    path.join(process.cwd(), 'js', 'models', 'nighthawk.js'),
+    'utf8'
+  ).replace(/\r\n/g, '\n');
+  const labelLoader = nighthawkSource.match(
+    /try \{\n          const labelFile = path\.join\(appPath, 'labels\.txt'\);[\s\S]*?\n        \} catch \(error\) \{[\s\S]*?\n        \}/
+  )?.[0];
+  assert.ok(labelLoader, 'Nighthawk should handle label loading errors');
+
+  const messages = [];
+  const context = {
+    fs: {
+      readFileSync() {
+        if (context.failRead) throw new Error('labels missing');
+        return 'label one\nlabel two';
+      },
+    },
+    path: { join: (...parts) => parts.join('/') },
+    console: { error() {} },
+    postMessage: message => messages.push(message),
+    worker: 4,
+    failRead: true,
+  };
+  const readLabels = vm.runInNewContext(
+    `(appPath) => { let labels; switch (true) { case true: { ${labelLoader} } } return labels; }`,
+    context
+  );
+
+  assert.equal(readLabels('/models/nighthawk'), undefined);
+  assert.equal(messages[0].message, 'model-error');
+  assert.equal(messages[0].error.message, 'labels missing');
+  assert.equal(messages[0].worker, 4);
+
+  context.failRead = false;
+  assert.deepEqual(Array.from(readLabels('/models/nighthawk')), ['label one', 'label two']);
+  assert.equal(messages.length, 1, 'successful label loading should not emit an error');
+});
+
+test('preserves tag IDs and assigns new tags a shared non-positional ID', async () => {
+  class TagsDatabase {
+    constructor() {
+      this.tags = new Map([
+        [0, 'Nocmig'],
+        [1, 'Local'],
+        [2, 'Existing'],
+        [3, 'Keep after removal'],
+      ]);
+    }
+
+    async getAsync(query, value) {
+      if (query.includes('WHERE name = ?')) {
+        const row = [...this.tags].find(([, name]) => name === value);
+        return row ? { id: row[0] } : undefined;
+      }
+      if (query.includes('MAX(id)')) {
+        return { id: Math.max(-1, ...this.tags.keys()) };
+      }
+      throw new Error(`Unexpected tag query: ${query}`);
+    }
+
+    async runAsync(query, ...values) {
+      if (query.startsWith('UPDATE tags SET name')) {
+        const [name, id] = values;
+        this.tags.set(id, name);
+        return;
+      }
+      if (query.startsWith('INSERT OR IGNORE INTO tags')) {
+        const [id, name] = values;
+        if (![...this.tags.values()].includes(name) && !this.tags.has(id)) {
+          this.tags.set(id, name);
+        }
+        return;
+      }
+      throw new Error(`Unexpected tag write: ${query}`);
+    }
+  }
+
+  const memoryDB = new TagsDatabase();
+  const diskDB = new TagsDatabase();
+  const helperSource = workerContent.match(
+    /async function upsertTag\(tag\) \{[\s\S]*?\n\}/
+  )?.[0];
+  assert.ok(helperSource, 'worker should define upsertTag');
+  const upsertTag = vm.runInNewContext(
+    `${helperSource}; upsertTag;`,
+    {
+      memoryDB,
+      diskDB,
+      dbMutex: { async lock() {}, unlock() {} },
+    }
+  );
+
+  await upsertTag({ id: 3, name: 'New tag' });
+  assert.equal(memoryDB.tags.get(3), 'Keep after removal');
+  assert.equal(diskDB.tags.get(3), 'Keep after removal');
+  assert.equal(memoryDB.tags.get(4), 'New tag');
+  assert.equal(diskDB.tags.get(4), 'New tag');
+
+  await upsertTag({ id: 1, oldName: 'Keep after removal', name: 'Renamed tag' });
+  assert.equal(memoryDB.tags.get(3), 'Renamed tag');
+  assert.equal(diskDB.tags.get(3), 'Renamed tag');
+
+  const uiContent = fs.readFileSync(path.join(process.cwd(), 'js', 'ui.js'), 'utf8');
+  assert.match(uiContent, /alteredOrNew\.oldName = previousTag\.name/);
+});
+
+test('disables database-only models while keeping them available for removal', () => {
+  const uiPath = path.join(process.cwd(), 'js', 'ui.js');
+  const uiContent = fs.readFileSync(uiPath, 'utf8');
+  const optionsFunction = uiContent.match(
+    /async function updateModelOptions\(customOnly\)\s*\{([\s\S]*?)\n\}/
+  )?.[1];
+  assert.ok(optionsFunction, 'updateModelOptions should exist');
+  const disabledExpression = optionsFunction.match(/option\.disabled\s*=\s*([\s\S]*?);/)?.[1];
+  assert.ok(disabledExpression, 'model options should define their disabled state');
+
+  const isDisabled = (model, customOnly, models, isMember) => vm.runInNewContext(
+    disabledExpression,
+    {
+      customOnly,
+      config: { models },
+      model,
+      freeModels: ['nocmig', 'chirpity', 'birdnet'],
+      STATE: { isMember },
+    }
+  );
+  assert.equal(isDisabled('custom-model', false, {}, true), true);
+  assert.equal(isDisabled('custom-model', false, { 'custom-model': {} }, true), false);
+  assert.equal(isDisabled('custom-model', true, {}, false), false);
+});
+
+test('renders BirdNET+ and legacy BirdNET3 model icons with their intended titles', () => {
+  const uiPath = path.join(process.cwd(), 'js', 'ui.js');
+  const uiContent = fs.readFileSync(uiPath, 'utf8');
+  const iconSource = uiContent.match(
+    /const updateModelIcon = \(model\) => \{[\s\S]*?\n\}/
+  )?.[0];
+  assert.ok(iconSource, 'updateModelIcon should exist');
+
+  const createImage = () => ({
+    attributes: {},
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+    },
+  });
+  const context = {
+    document: {
+      createElement: tag => tag === 'img' ? createImage() : {},
+    },
+    DOM: {
+      modelIcon: {
+        children: [],
+        replaceChildren(...children) {
+          this.children = children;
+        },
+        appendChild(child) {
+          this.children.push(child);
+        },
+      },
+    },
+    i18n: { get: () => ({ custom: 'Custom' }) },
+  };
+  const updateModelIcon = vm.runInNewContext(
+    `${iconSource}; updateModelIcon;`,
+    context
+  );
+
+  updateModelIcon('birdnet+');
+  assert.equal(context.DOM.modelIcon.children[0].attributes.src, 'img/icon/birdnet_logo.png');
+  assert.equal(context.DOM.modelIcon.children[0].attributes.title, 'BirdNET+');
+  assert.equal(context.DOM.modelIcon.children[1].textContent, '+');
+
+  updateModelIcon('birdnet3');
+  assert.equal(context.DOM.modelIcon.children[0].attributes.title, 'BirdNET3 (preview 3.1)');
+});
+
+test('reserves one analysis request until the model is ready or the request is cancelled', async () => {
+  const uiContent = fs.readFileSync(path.join(process.cwd(), 'js', 'ui.js'), 'utf8');
+  const postSource = uiContent.match(
+    /function postAnalyseMessage\(args\) \{[\s\S]*?\n\}/
+  )?.[0];
+  const cancelSource = uiContent.match(
+    /function cancelPendingAnalysisRequest\(\) \{[\s\S]*?\n\}/
+  )?.[0];
+  assert.ok(postSource && cancelSource, 'UI should define analysis request reservation handlers');
+
+  const waits = [];
+  const posted = [];
+  const toasts = [];
+  const context = {
+    PREDICTING: false,
+    pendingAnalysisRequest: null,
+    modelReady: false,
+    utils: {
+      waitFor: predicate => new Promise((resolve, reject) => {
+        waits.push({ predicate, resolve, reject });
+      }),
+      disableMenuItem() {},
+    },
+    generateToast: toast => toasts.push(toast),
+    console: { error() {} },
+    powerSave() {},
+    disableSettingsDuringAnalysis() {},
+    STATE: { summary: [] },
+    analyseReset() {},
+    refreshResultsView() {},
+    resetResults() {},
+    DOM: { resultHeader: { classList: { replace() {} } } },
+    worker: {
+      postMessage: message => {
+        if (context.failPost) throw new Error('post failed');
+        posted.push(message);
+      },
+    },
+    failPost: false,
+  };
+  const { postAnalyseMessage, cancelPendingAnalysisRequest } = vm.runInNewContext(
+    `${postSource}\n${cancelSource}; ({ postAnalyseMessage, cancelPendingAnalysisRequest });`,
+    context
+  );
+  const args = { start: 0 };
+
+  const firstRequest = postAnalyseMessage(args);
+  postAnalyseMessage(args);
+  assert.equal(waits.length, 1);
+  assert.equal(toasts.length, 1, 'a second click should be rejected while a request waits');
+
+  context.modelReady = true;
+  waits[0].resolve();
+  await firstRequest;
+  assert.equal(posted.length, 1);
+  assert.equal(context.pendingAnalysisRequest, null);
+
+  context.PREDICTING = false;
+  context.modelReady = false;
+  const cancelledRequest = postAnalyseMessage(args);
+  cancelPendingAnalysisRequest();
+  waits[1].resolve();
+  await cancelledRequest;
+  assert.equal(posted.length, 1, 'a cancelled request must not be posted');
+  assert.equal(context.pendingAnalysisRequest, null);
+
+  const unreadyRequest = postAnalyseMessage(args);
+  waits[2].resolve();
+  await unreadyRequest;
+  assert.equal(posted.length, 1, 'a request must recheck modelReady before posting');
+  assert.equal(context.pendingAnalysisRequest, null);
+
+  context.modelReady = true;
+  context.disableSettingsDuringAnalysis = enabled => {
+    if (enabled) context.modelReady = false;
+  };
+  const readinessRace = postAnalyseMessage(args);
+  waits[3].resolve();
+  await readinessRace;
+  assert.equal(posted.length, 1, 'model readiness should be checked immediately before posting');
+  assert.equal(context.pendingAnalysisRequest, null);
+  context.disableSettingsDuringAnalysis = () => {};
+
+  const failedWait = postAnalyseMessage(args);
+  waits[4].reject(new Error('wait failed'));
+  await failedWait;
+  assert.equal(context.pendingAnalysisRequest, null, 'failed waits should release the reservation');
+
+  context.modelReady = true;
+  context.failPost = true;
+  const failedPost = postAnalyseMessage(args);
+  waits[5].resolve();
+  await failedPost;
+  assert.equal(context.pendingAnalysisRequest, null, 'failed posts should release the reservation');
+  assert.equal(context.PREDICTING, false, 'failed posts should restore prediction state');
+});
+
+test('passes the downloaded BirdNET+ labels path to species setup', () => {
+  assert.ok(
+    /p\.join\(modelPath,\s*"BirdNET\+_V3\.0_Global_12K_Labels\.csv"\)/.test(workerContent),
+    'Database species setup should use the downloaded BirdNET+ labels'
+  );
+});
+
+test('loads BirdNET+ geomodel list labels lazily from the downloaded cache', () => {
+  const geomodelPath = path.join(process.cwd(), 'js', 'models', 'geomodel.js');
+  const geomodelContent = fs.readFileSync(geomodelPath, 'utf-8');
+  assert.ok(
+    /path\.join\(__dirname,\s*"BirdNET3",\s*"BirdNET\+_V3\.0_Global_12K_Labels\.csv"\)/.test(geomodelContent),
+    'Geomodel should resolve BirdNET+ labels from the BirdNET3 model directory'
+  );
+  assert.ok(
+    !/const BIRDNETPLUS_LABELS\s*=\s*getLabels/.test(geomodelContent),
+    'Geomodel should not load BirdNET+ labels during worker startup'
+  );
+});
+
+test('resolves BirdNET+ updates from the independent latest model release', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8');
+  const cachePath = path.join(process.cwd(), 'js', 'models', 'model_cache.js');
+  const cacheContent = fs.readFileSync(cachePath, 'utf-8');
+  assert.ok(
+    modelContent.includes('const MODEL_REPOSITORY = "Mattk70/Chirpity-models";') &&
+      modelContent.includes('https://api.github.com/repos/${MODEL_REPOSITORY}/releases/latest'),
+    'BirdNET+ should query the dedicated model repository latest release'
+  );
+  assert.ok(
+    /path\.join\(modelRoot,\s*release\.tag\)/.test(cacheContent),
+    'Each model release should have a distinct cache directory'
+  );
+  assert.ok(
+    /latest\.json/.test(cacheContent) && /using cached release/.test(cacheContent),
+    'Previously cached model files should remain usable when GitHub is unavailable'
+  );
+});
+
+test('sizes BirdNET+ audio batches and ONNX tensors from chunkLength', async () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const bufferStart = modelContent.indexOf('function ensureBuffers(force)');
+  const bufferEnd = modelContent.indexOf('\n\nasync function installModelArchive', bufferStart);
+  const batchStart = modelContent.indexOf('const createAudioTensorBatch = (');
+  const batchEnd = modelContent.indexOf('\n\n/**\n * Run inference for a batch', batchStart);
+  assert.ok(bufferStart >= 0 && bufferEnd > bufferStart, 'BirdNET+ should define ensureBuffers');
+  assert.ok(batchStart >= 0 && batchEnd > batchStart, 'BirdNET+ should define audio tensor batching');
+  const audioBatching = vm.runInNewContext(
+    `${modelContent.slice(bufferStart, bufferEnd)}\n${modelContent.slice(batchStart, batchEnd)}; ({ ensureBuffers, createAudioTensorBatch });`,
+    {
+      chunkLength: 5,
+      batchSize: 2,
+      inputTensor: null,
+      inputData: null,
+    }
+  );
+  audioBatching.ensureBuffers(true);
+  assert.equal(audioBatching.createAudioTensorBatch([
+    Float32Array.of(1, 2, 3),
+    Float32Array.of(4, 5, 6, 7, 8),
+  ]).length, 10);
+  assert.deepEqual(
+    Array.from(audioBatching.createAudioTensorBatch([
+      Float32Array.of(1, 2, 3),
+      Float32Array.of(4, 5, 6, 7, 8),
+    ])),
+    [1, 2, 3, 0, 0, 4, 5, 6, 7, 8]
+  );
+  assert.throws(
+    () => audioBatching.createAudioTensorBatch([new Float32Array(6)]),
+    /Audio input exceeds the 5-sample model window/
+  );
+
+  const predictStart = modelContent.indexOf('async function predictBatch(');
+  const predictEnd = modelContent.indexOf('\n}\n/**\n * Select the five highest values', predictStart);
+  assert.ok(predictStart >= 0 && predictEnd > predictStart, 'BirdNET+ should define predictBatch');
+  let onnxInput;
+  const predictBatch = vm.runInNewContext(
+    `${modelContent.slice(predictStart, predictEnd + 2)}; predictBatch;`,
+    {
+      chunkLength: 5,
+      batchSize: 2,
+      l2Normalize() {},
+      numClasses: 5,
+      ort: {
+        Tensor: class {
+          constructor(type, data, dimensions) {
+            this.type = type;
+            this.data = data;
+            this.dims = dimensions;
+          }
+        },
+      },
+      runner: null,
+      sampleRate: 1,
+      session: {
+        async run({ input }) {
+          onnxInput = input;
+          return {
+            embeddings: { data: new Float32Array(4) },
+            predictions: { data: new Float32Array(10) },
+          };
+        },
+      },
+      topKProbs: () => ({ idx: [0], probs: [1] }),
+      Float16Array: Float32Array,
+    }
+  );
+  await predictBatch(new Float32Array(10), [0, 5], false, false);
+  assert.deepEqual(onnxInput.dims, [2, 5]);
+  assert.equal(onnxInput.data.length, 10);
+});
+
+test('resizes BirdNET+ audio buffers when the ONNX window changes', async () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const start = modelContent.indexOf('onmessage = async (e) => {');
+  const end = modelContent.indexOf('\n};\n\n\n/**\n * Pack model-sized audio chunks', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should define its message handler');
+  const bufferSizes = [];
+  const context = {
+    chunkLength: 96_000,
+    sampleRate: 32_000,
+    runner: null,
+    ensureBuffers: force => bufferSizes.push(force),
+    modelPath: undefined,
+  };
+  const onmessage = vm.runInNewContext(
+    `${modelContent.slice(start, end + 3)}; onmessage;`,
+    context
+  );
+  await onmessage({ data: { message: 'change-window-size', windowSize: 5 } });
+  assert.equal(context.chunkLength, 160_000);
+  assert.deepEqual(bufferSizes, [true]);
+});
+
+test('retains the fixed three-second Core ML window', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8');
+  assert.match(modelContent, /chunkLength = \(usesCoreML \? 3 : data\.windowSize\) \* sampleRate/);
+  assert.match(modelContent, /runner \? 3 : data\.windowSize/);
+});
+
+test('allows root license text files but rejects unexpected archive paths', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const start = modelContent.indexOf('function isAllowedModelArchiveEntry(');
+  const end = modelContent.indexOf('\n\n/**\n * Get the verified BirdNET+ model directory', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should define its archive entry allowlist');
+  const context = {
+    path,
+    IS_APPLE_SILICON: false,
+    LABELS_FILENAME: 'BirdNET+_V3.0_Global_12K_Labels.csv',
+    ONNX_FILENAME: 'model_fp16_gpu.onnx',
+  };
+  const isAllowed = vm.runInNewContext(
+    `${modelContent.slice(start, end)}; isAllowedModelArchiveEntry;`,
+    context
+  );
+  assert.equal(isAllowed('MODEL_LICENSE.txt'), true);
+  assert.equal(isAllowed('ACCEPTIBLE_USE.TXT'), true);
+  assert.equal(isAllowed('model_fp16_gpu.onnx'), true);
+  assert.equal(isAllowed('nested/LICENSE.txt'), false);
+  assert.equal(isAllowed('../LICENSE.txt'), false);
+  assert.equal(isAllowed('..\\LICENSE.txt'), false);
+  assert.equal(isAllowed('LICENSE.txt/'), false);
+  assert.equal(isAllowed('unexpected.bin'), false);
+  assert.equal(isAllowed('coreml-runner', true), false);
+  assert.equal(isAllowed('model_fp16.mlmodelc', true), true);
+  assert.equal(isAllowed('model_fp16.mlmodelc/Info.plist', true), true);
+});
+
+test('extracts and validates BirdNET+ archives with the Node tar library', async () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const installStart = modelContent.indexOf('async function installModelArchive(');
+  const allowStart = modelContent.indexOf('function isAllowedModelArchiveEntry(');
+  const allowEnd = modelContent.indexOf('\n\n/**\n * Get the verified BirdNET+ model directory', allowStart);
+  assert.ok(
+    installStart >= 0 && allowStart > installStart && allowEnd > allowStart,
+    'BirdNET+ should define archive extraction and validation'
+  );
+  const source = [
+    modelContent.slice(installStart, allowStart),
+    modelContent.slice(allowStart, allowEnd),
+    'installModelArchive;',
+  ].join('\n');
+  const installModelArchive = vm.runInNewContext(source, {
+    fs,
+    path,
+    pipeline,
+    tar,
+    IS_APPLE_SILICON: false,
+    LABELS_FILENAME: 'BirdNET+_V3.0_Global_12K_Labels.csv',
+    ONNX_FILENAME: 'model_fp16_gpu.onnx',
+  });
+  const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'birdnet-tar-test-'));
+  const sourceDirectory = path.join(tempDirectory, 'source');
+  const extractedDirectory = path.join(tempDirectory, 'extracted');
+  fs.mkdirSync(sourceDirectory);
+  fs.mkdirSync(extractedDirectory);
+  const archivePath = path.join(tempDirectory, 'model.tar.gz');
+  const requiredFiles = [
+    'model_fp16_gpu.onnx',
+    'BirdNET+_V3.0_Global_12K_Labels.csv',
+    'LICENSE.txt',
+  ];
+
+  try {
+    for (const file of requiredFiles) {
+      fs.writeFileSync(path.join(sourceDirectory, file), `${file} contents`);
+    }
+    await tar.create({ gzip: true, file: archivePath, cwd: sourceDirectory }, requiredFiles);
+    await installModelArchive({}, archivePath, extractedDirectory);
+    assert.equal(
+      fs.readFileSync(path.join(extractedDirectory, 'model_fp16_gpu.onnx'), 'utf8'),
+      'model_fp16_gpu.onnx contents'
+    );
+    assert.equal(
+      fs.readFileSync(path.join(extractedDirectory, 'LICENSE.txt'), 'utf8'),
+      'LICENSE.txt contents'
+    );
+
+    fs.rmSync(extractedDirectory, { recursive: true, force: true });
+    fs.mkdirSync(extractedDirectory);
+    const unsafeFile = 'unexpected.bin';
+    fs.writeFileSync(path.join(sourceDirectory, unsafeFile), 'should not be extracted');
+    await tar.create(
+      { gzip: true, file: archivePath, cwd: sourceDirectory },
+      [...requiredFiles, unsafeFile]
+    );
+    await assert.rejects(
+      installModelArchive({}, archivePath, extractedDirectory),
+      /archive contains unexpected files/
+    );
+    assert.equal(fs.existsSync(path.join(extractedDirectory, unsafeFile)), false);
+  } finally {
+    fs.rmSync(tempDirectory, { recursive: true, force: true });
+  }
+});
+
+test('skips AppleDouble sidecars while extracting Core ML model archives', async () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const installStart = modelContent.indexOf('async function installModelArchive(');
+  const allowStart = modelContent.indexOf('function isAllowedModelArchiveEntry(');
+  const allowEnd = modelContent.indexOf('\n\n/**\n * Get the verified BirdNET+ model directory', allowStart);
+  assert.ok(installStart >= 0 && allowStart > installStart && allowEnd > allowStart);
+  const installModelArchive = vm.runInNewContext([
+    modelContent.slice(installStart, allowStart),
+    modelContent.slice(allowStart, allowEnd),
+    'installModelArchive;',
+  ].join('\n'), {
+    fs,
+    path,
+    pipeline,
+    tar,
+    IS_APPLE_SILICON: true,
+    LABELS_FILENAME: 'BirdNET+_V3.0_Global_12K_Labels.csv',
+    ONNX_FILENAME: 'model_fp16_gpu.onnx',
+  });
+  const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'birdnet-coreml-tar-test-'));
+  const sourceDirectory = path.join(tempDirectory, 'source');
+  const modelDirectory = path.join(sourceDirectory, 'model_fp16.mlmodelc');
+  const extractedDirectory = path.join(tempDirectory, 'extracted');
+  fs.mkdirSync(modelDirectory, { recursive: true });
+  fs.mkdirSync(extractedDirectory);
+  const archivePath = path.join(tempDirectory, 'model.tar.gz');
+  const labelsFile = 'BirdNET+_V3.0_Global_12K_Labels.csv';
+  const licenseFiles = ['MODEL_LICENSE.txt', 'ACCEPTABLE_USE.txt'];
+
+  try {
+    fs.writeFileSync(path.join(sourceDirectory, labelsFile), 'labels');
+    fs.writeFileSync(path.join(sourceDirectory, `._${labelsFile}`), 'AppleDouble metadata');
+    fs.writeFileSync(path.join(sourceDirectory, '._model_fp16.mlmodelc'), 'AppleDouble metadata');
+    fs.writeFileSync(path.join(modelDirectory, 'weights'), 'model weights');
+    fs.writeFileSync(path.join(modelDirectory, '._weights'), 'AppleDouble metadata');
+    for (const file of licenseFiles) {
+      fs.writeFileSync(path.join(sourceDirectory, file), 'license');
+      fs.writeFileSync(path.join(sourceDirectory, `._${file}`), 'AppleDouble metadata');
+    }
+
+    await tar.create({
+      gzip: true,
+      file: archivePath,
+      cwd: sourceDirectory,
+    }, [
+      labelsFile,
+      `._${labelsFile}`,
+      '._model_fp16.mlmodelc',
+      ...licenseFiles.flatMap(file => [file, `._${file}`]),
+      'model_fp16.mlmodelc',
+    ]);
+    await installModelArchive({}, archivePath, extractedDirectory);
+
+    assert.equal(fs.readFileSync(path.join(extractedDirectory, labelsFile), 'utf8'), 'labels');
+    assert.equal(
+      fs.readFileSync(path.join(extractedDirectory, 'model_fp16.mlmodelc', 'weights'), 'utf8'),
+      'model weights'
+    );
+    assert.equal(fs.existsSync(path.join(extractedDirectory, `._${labelsFile}`)), false);
+    assert.equal(fs.existsSync(path.join(extractedDirectory, '._model_fp16.mlmodelc')), false);
+    assert.equal(
+      fs.existsSync(path.join(extractedDirectory, 'model_fp16.mlmodelc', '._weights')),
+      false
+    );
+  } finally {
+    fs.rmSync(tempDirectory, { recursive: true, force: true });
+  }
+});
+
+test('uses the Node tar package as a direct runtime dependency', () => {
+  const packageJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
+  assert.ok(packageJson.dependencies.tar, 'tar should be declared as a runtime dependency');
+});
+
+test('localizes insufficient model disk space in every supported toast locale', () => {
+  const i18nPath = path.join(process.cwd(), 'js', 'utils', 'i18n.js');
+  const i18nContent = fs.readFileSync(i18nPath, 'utf8');
+  const end = i18nContent.indexOf('\nconst Files =');
+  assert.ok(end > 0, 'i18n should define its toast translations');
+  const Toasts = vm.runInNewContext(`${i18nContent.slice(0, end)}; Toasts;`);
+  const locales = ['en', 'da', 'de', 'es', 'fr', 'ja', 'nl', 'pt', 'ru', 'sv', 'zh'];
+  for (const locale of locales) {
+    assert.ok(
+      Toasts[locale]?.modelDownloadInsufficientSpace,
+      `${locale} should define the insufficient model disk-space toast`
+    );
+  }
+});
+
+test('routes model disk-space errors to one localized toast', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf8');
+  assert.match(
+    modelContent,
+    /error:\s*\{\s*message:\s*error\.message,\s*code:\s*error\.code/
+  );
+  assert.match(
+    workerContent,
+    /error\.code === "INSUFFICIENT_MODEL_DISK_SPACE"\s*\?\s*"modelDownloadInsufficientSpace"/
+  );
+  assert.match(workerContent, /e\.code !== "INSUFFICIENT_MODEL_DISK_SPACE"/);
+});
+
+test('authenticates GitHub release metadata requests when GH_TOKEN is available', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const start = modelContent.indexOf('function getReleaseApiHeaders()');
+  const end = modelContent.indexOf('\n\n/**\n * Fetch the latest stable BirdNET+ release', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should build release API headers');
+  const source = `${modelContent.slice(start, end)}; getReleaseApiHeaders;`;
+  const getHeadersWithToken = vm.runInNewContext(source, {
+    process: { env: { GH_TOKEN: 'ci-test-token' } },
+  });
+  assert.equal(getHeadersWithToken().Authorization, 'Bearer ci-test-token');
+
+  const getHeadersWithoutToken = vm.runInNewContext(source, { process: { env: {} } });
+  assert.equal(getHeadersWithoutToken().Authorization, undefined);
+
+  assert.match(
+    modelContent,
+    /error\.statusCode !== 401 \|\| !headers\.Authorization/,
+    'a rejected token should trigger an anonymous release metadata retry'
+  );
+  assert.match(modelContent, /delete anonymousHeaders\.Authorization/);
+});
+
+test('custom-list confidence overrides can admit detections below five percent', () => {
+  const source = workerContent.replace(/\r\n/g, '\n');
+  const updateStart = source.indexOf('function updateDetectionState({');
+  const updateEnd = source.indexOf('\n\n// This because we need detection processing', updateStart);
+  assert.ok(updateStart >= 0 && updateEnd > updateStart, 'Worker should define detection updates');
+  const detectionContext = { STATE: { detectionState: {} } };
+  const updateDetectionState = vm.runInNewContext(
+    `${source.slice(updateStart, updateEnd)}; updateDetectionState;`,
+    detectionContext
+  );
+  const allowedStart = source.indexOf('function allowedByList(result)');
+  const allowedEnd = source.indexOf('\n\nconst sendResult', allowedStart);
+  const frameStart = source.indexOf('function isCustomListFrameAllowed(');
+  const frameEnd = source.indexOf('\n\nconst sendResult', frameStart);
+  assert.ok(allowedStart >= 0 && allowedEnd > allowedStart, 'Worker should define custom-list filtering');
+  assert.ok(frameStart >= 0 && frameEnd > frameStart, 'Worker should filter custom-list frames');
+  const customListState = {
+    detect: { confidence: 450 },
+    customLabelsMap: {
+      'House Sparrow': [{ confidence: 20 }],
+    },
+    modelLabels: [null, 'Passer domesticus,House Sparrow'],
+    model: 'birdnet',
+  };
+  const isCustomListFrameAllowed = vm.runInNewContext(
+    `${source.slice(allowedStart, allowedEnd)}\n${source.slice(frameStart, frameEnd)}; isCustomListFrameAllowed;`,
+    {
+      STATE: customListState,
+      getSplitChar: () => /[,._]/,
+    }
+  );
+  const customDetection = {
+    file: 'custom-list',
+    keysArray: [0],
+    speciesIDBatch: [[1]],
+    confidenceBatch: [[0.03]],
+    threshold: 450,
+    predictionLength: 3,
+    dropSingles: false,
+    isCustomList: true,
+    selection: false,
+    merge: false,
+    isDetectionAllowed: (species, start, score) =>
+      isCustomListFrameAllowed(species, start, score, 0, 1),
+  };
+  const detections = updateDetectionState(customDetection);
+  assert.equal(detections.length, 1);
+  assert.equal(detections[0].confidence, 30);
+  assert.equal(updateDetectionState({ ...customDetection, isCustomList: false }).length, 0);
+  assert.equal(
+    updateDetectionState({ ...customDetection, selection: true, threshold: 50 }).length,
+    0
+  );
+  updateDetectionState({ ...customDetection, file: 'merged-custom-list', merge: true });
+  updateDetectionState({
+    ...customDetection,
+    file: 'merged-custom-list',
+    keysArray: [1],
+    merge: true,
+  });
+  assert.equal(detectionContext.STATE.detectionState['merged-custom-list'].get(1).end, 4);
+  const completedMerge = updateDetectionState({
+    ...customDetection,
+    file: 'merged-custom-list',
+    keysArray: [5],
+    speciesIDBatch: [[]],
+    confidenceBatch: [[]],
+    merge: true,
+  });
+  assert.equal(completedMerge.length, 1);
+  assert.equal(completedMerge[0].confidence, 30);
+
+  const globalOnlyState = {
+    detect: { confidence: 450 },
+    customLabelsMap: { 'House Sparrow': [{}] },
+    modelLabels: [null, 'Passer domesticus,House Sparrow'],
+    model: 'birdnet',
+    detectionState: {},
+  };
+  const globalOnlyAllowed = vm.runInNewContext(
+    `${source.slice(allowedStart, allowedEnd)}\n${source.slice(frameStart, frameEnd)}; isCustomListFrameAllowed;`,
+    {
+      STATE: globalOnlyState,
+      getSplitChar: () => /[,._]/,
+    }
+  );
+  const globalOnlyFilter = (species, start, score) =>
+    globalOnlyAllowed(species, start, score, 0, 1);
+  const globalOnly = { ...customDetection, isDetectionAllowed: globalOnlyFilter };
+  detectionContext.STATE = globalOnlyState;
+  updateDetectionState({
+    ...globalOnly,
+    file: 'global-only',
+    merge: true,
+  });
+  assert.equal(globalOnlyState.detectionState['global-only'].size, 0);
+
+  updateDetectionState({
+    ...globalOnly,
+    file: 'global-only-extension',
+    confidenceBatch: [[0.6]],
+    merge: true,
+  });
+  updateDetectionState({
+    ...globalOnly,
+    file: 'global-only-extension',
+    keysArray: [1],
+    merge: true,
+  });
+  assert.equal(
+    globalOnlyState.detectionState['global-only-extension'].get(1).end,
+    3
+  );
+});
+
+test('resolves the Core ML runner beside the packaged BirdNET+ module', () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const posixPath = path.posix;
+  const start = modelContent.indexOf('function getBundledCoreMLRunnerPath()');
+  const end = modelContent.indexOf('\n\nfunction assertBundledCoreMLRunner()', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should resolve its bundled Core ML runner');
+  const getRunnerPath = vm.runInNewContext(
+    `${modelContent.slice(start, end)}; getBundledCoreMLRunnerPath;`,
+    {
+      __dirname: '/Applications/Chirpity.app/Contents/Resources/app.asar/js/models',
+      path: posixPath,
+    }
+  );
+  assert.equal(
+    getRunnerPath(),
+    posixPath.join(
+      '/',
+      'Applications',
+      'Chirpity.app',
+      'Contents',
+      'Resources',
+      'app.asar.unpacked',
+      'js',
+      'models',
+      'coreml-runner'
+    )
+  );
+  const developmentRunnerPath = vm.runInNewContext(
+    `${modelContent.slice(start, end)}; getBundledCoreMLRunnerPath;`,
+    { __dirname: '/workspace/js/models', path: posixPath }
+  );
+  assert.equal(developmentRunnerPath(), posixPath.join('/', 'workspace', 'js', 'models', 'coreml-runner'));
+});
+
+test('rejects Core ML predictions on stdin errors without changing write callback errors', async () => {
+  const { EventEmitter } = require('node:events');
+  const runnerPath = path.join(process.cwd(), 'js', 'models', 'coreml-runner.cjs');
+  const runnerSource = fs.readFileSync(runnerPath, 'utf8');
+  const child = new EventEmitter();
+  child.stdin = new EventEmitter();
+  child.stdin.write = (_chunk, callback) => callback();
+  child.stdin.end = () => {};
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  const runnerModule = { exports: {} };
+
+  vm.runInNewContext(runnerSource, {
+    Buffer,
+    Float32Array,
+    module: runnerModule,
+    process: { env: {} },
+    require: name => {
+      assert.equal(name, 'node:child_process');
+      return { spawn: () => child };
+    },
+  });
+  const { CoreMLRunner } = runnerModule.exports;
+  const runner = new CoreMLRunner('/coreml-runner', '/model');
+  const stdinError = new Error('stdin failed');
+  const pendingRead = runner.readExactly(12);
+  const rejectedRead = assert.rejects(pendingRead, error => error === stdinError);
+  child.stdin.emit('error', stdinError);
+  await rejectedRead;
+
+  const writeError = new Error('write callback failed');
+  child.stdin.write = (_chunk, callback) => callback(writeError);
+  const writeRunner = new CoreMLRunner('/coreml-runner', '/model');
+  await assert.rejects(
+    writeRunner.predict(new Float32Array(1), 1, 1),
+    error => error === writeError
+  );
+});
+
+test('waits for Core ML warm-up and rejects failed helper startup', async () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const start = modelContent.indexOf('async function loadModel(');
+  const end = modelContent.indexOf('\n}\n\n/**\n * Handle model lifecycle', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should define loadModel');
+
+  let resolveWarmup;
+  const warmup = new Promise(resolve => {
+    resolveWarmup = resolve;
+  });
+  let notifyWarmupStarted;
+  const warmupStarted = new Promise(resolve => {
+    notifyWarmupStarted = resolve;
+  });
+  let runnerInstance;
+  let warmupArgs;
+  const context = {
+    CoreMLRunner: class {
+      constructor() {
+        runnerInstance = this;
+      }
+
+      predict(...args) {
+        warmupArgs = args;
+        notifyWarmupStarted();
+        return warmup;
+      }
+
+      close() {
+        this.closed = true;
+      }
+    },
+    IS_APPLE_SILICON: true,
+    chunkLength: 3,
+    batchSize: 2,
+    cancelled: false,
+    ensureModelFiles: async () => '/cached-model',
+    getBundledCoreMLRunnerPath: () => '/coreml-runner',
+    inputData: new Float32Array(6),
+    modelLoadAbortController: null,
+    onModelAssetsReady() {},
+    path,
+    runner: null,
+    session: null,
+  };
+  const loadModel = vm.runInNewContext(
+    `${modelContent.slice(start, end + 2)}; loadModel;`,
+    context
+  );
+  let loadResolved = false;
+  const loading = loadModel('birdnet+', 'webgpu', 2, '/cache', () => {}, () => {}, null)
+    .then(() => { loadResolved = true; });
+  await warmupStarted;
+  assert.equal(loadResolved, false, 'loadModel should wait for helper warm-up');
+  assert.ok(runnerInstance, 'Core ML helper should be created before warm-up');
+  assert.equal(warmupArgs[0].length, 6);
+  assert.equal(warmupArgs[2], 3);
+  resolveWarmup();
+  await loading;
+  assert.equal(loadResolved, true);
+
+  const startupError = new Error('helper startup failed');
+  const failedContext = {
+    ...context,
+    CoreMLRunner: class {
+      constructor() {
+        runnerInstance = this;
+      }
+
+      predict() {
+        return Promise.reject(startupError);
+      }
+
+      close() {
+        this.closed = true;
+      }
+    },
+    runner: null,
+  };
+  const failedLoadModel = vm.runInNewContext(
+    `${modelContent.slice(start, end + 2)}; loadModel;`,
+    failedContext
+  );
+  await assert.rejects(
+    failedLoadModel('birdnet+', 'webgpu', 2, '/cache', () => {}, () => {}, null),
+    startupError
+  );
+  assert.equal(failedContext.runner, null, 'failed helper should not remain available');
+  assert.equal(runnerInstance.closed, true, 'failed helper should be closed');
+});
+
+test('returns prediction failures with the original request id', async () => {
+  const modelPath = path.join(process.cwd(), 'js', 'models', 'birdnet_plus.js');
+  const modelContent = fs.readFileSync(modelPath, 'utf-8').replace(/\r\n/g, '\n');
+  const start = modelContent.indexOf('onmessage = async (e) => {');
+  const end = modelContent.indexOf('\n};\n\n\n/**\n * Pack model-sized audio chunks', start);
+  assert.ok(start >= 0 && end > start, 'BirdNET+ should define its message handler');
+
+  const responses = [];
+  const onmessage = vm.runInNewContext(
+    `${modelContent.slice(start, end + 3)}; onmessage;`,
+    {
+      cancelled: false,
+      currentGeneration: 1,
+      console: { error() {} },
+      modelPath: undefined,
+      postMessage: response => responses.push(response),
+      predictChunk: async () => {
+        throw new Error('inference failed');
+      },
+    }
+  );
+  await onmessage({
+    data: {
+      message: 'predict',
+      id: 27,
+      worker: 2,
+      chunks: [],
+      start: [],
+      file: 'recording.wav',
+      fileStart: 0,
+      resetResults: false,
+      queryMode: false,
+      batchIndex: 4,
+    },
+  });
+
+  assert.deepEqual(responses, [{
+    message: 'prediction',
+    id: 27,
+    error: 'inference failed',
+    worker: 2,
+  }]);
+});
+
+test('packages the Core ML runner only for darwin/arm64', async () => {
+  const { Arch } = require('builder-util');
+  const afterPack = require(path.join(process.cwd(), 'build', 'afterPack.js'));
+  const packageBuild = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).build;
+  assert.ok(packageBuild.asarUnpack.includes('js/models/coreml-runner'));
+  assert.equal(packageBuild.afterPack, './build/afterPack.js');
+  assert.equal(afterPack.shouldIncludeCoreMLRunner('darwin', Arch.arm64), true);
+  assert.equal(afterPack.shouldIncludeCoreMLRunner('darwin', Arch.x64), false);
+  assert.equal(afterPack.shouldIncludeCoreMLRunner('linux', Arch.arm64), false);
+  assert.equal(afterPack.shouldIncludeCoreMLRunner('win32', Arch.x64), false);
+
+  const temporaryDirectory = fs.mkdtempSync(path.join(require('os').tmpdir(), 'chirpity-after-pack-'));
+  const intelMacRunner = path.join(
+    temporaryDirectory,
+    'mac-x64',
+    'Chirpity.app',
+    'Contents',
+    'Resources',
+    'app.asar.unpacked',
+    'js',
+    'models',
+    'coreml-runner'
+  );
+  const windowsRunner = path.join(
+    temporaryDirectory,
+    'win32',
+    'resources',
+    'app.asar.unpacked',
+    'js',
+    'models',
+    'coreml-runner'
+  );
+  const nonAppleSiliconRunner = path.join(
+    temporaryDirectory,
+    'linux',
+    'resources',
+    'app.asar.unpacked',
+    'js',
+    'models',
+    'coreml-runner'
+  );
+  const appleSiliconRunner = path.join(
+    temporaryDirectory,
+    'mac-arm64',
+    'Chirpity.app',
+    'Contents',
+    'Resources',
+    'app.asar.unpacked',
+    'js',
+    'models',
+    'coreml-runner'
+  );
+  try {
+    fs.mkdirSync(path.dirname(intelMacRunner), { recursive: true });
+    fs.writeFileSync(intelMacRunner, 'runner', { mode: 0o755 });
+    await afterPack({
+      appOutDir: path.join(temporaryDirectory, 'mac-x64'),
+      electronPlatformName: 'darwin',
+      arch: Arch.x64,
+      packager: { appInfo: { productFilename: 'Chirpity' } },
+    });
+    assert.equal(fs.existsSync(intelMacRunner), false);
+
+    fs.mkdirSync(path.dirname(nonAppleSiliconRunner), { recursive: true });
+    fs.writeFileSync(nonAppleSiliconRunner, 'runner', { mode: 0o755 });
+    await afterPack({
+      appOutDir: path.join(temporaryDirectory, 'linux'),
+      electronPlatformName: 'linux',
+      arch: Arch.x64,
+      packager: { appInfo: { productFilename: 'Chirpity' } },
+    });
+    assert.equal(fs.existsSync(nonAppleSiliconRunner), false);
+
+    fs.mkdirSync(path.dirname(windowsRunner), { recursive: true });
+    fs.writeFileSync(windowsRunner, 'runner', { mode: 0o755 });
+    await afterPack({
+      appOutDir: path.join(temporaryDirectory, 'win32'),
+      electronPlatformName: 'win32',
+      arch: Arch.x64,
+      packager: { appInfo: { productFilename: 'Chirpity' } },
+    });
+    assert.equal(fs.existsSync(windowsRunner), false);
+
+    fs.mkdirSync(path.dirname(appleSiliconRunner), { recursive: true });
+    fs.writeFileSync(appleSiliconRunner, 'runner', { mode: 0o755 });
+    await afterPack({
+      appOutDir: path.join(temporaryDirectory, 'mac-arm64'),
+      electronPlatformName: 'darwin',
+      arch: Arch.arm64,
+      packager: { appInfo: { productFilename: 'Chirpity' } },
+    });
+    assert.equal(fs.existsSync(appleSiliconRunner), true);
+  } finally {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test('cancelling startup restores the bundled model instead of retrying BirdNET+', () => {
+  const start = workerContent.indexOf('function getModelRestoreOptions(requestedOptions)');
+  const end = workerContent.indexOf('\nipcRenderer.on("new-client"', start);
+  assert.ok(start >= 0 && end > start, 'Worker should define model-load recovery options');
+  const source = workerContent.slice(start, end);
+  const context = {
+    STATE: {
+      model: 'birdnet+',
+      detect: { backend: 'webgpu' },
+      modelPath: undefined,
+    },
+    predictWorkers: [],
+    BATCH_SIZE: 16,
+    NUM_WORKERS: 1,
+    WINDOW_SIZE: 3,
+  };
+  const getRestoreOptions = vm.runInNewContext(
+    `${source}; getModelRestoreOptions;`,
+    context
+  );
+  assert.equal(getRestoreOptions({ model: 'birdnet+' }).model, 'birdnet');
+});
+
+test('model-load failures restore the prior model without rejecting the initialization gate', async () => {
+  const helperSource = workerContent.match(
+    /async function recoverModelLoad\(error, restoreOptions, requestedModel\) \{[\s\S]*?\n\}/
+  )?.[0];
+  assert.ok(helperSource, 'worker should define model-load recovery');
+  assert.match(
+    workerContent,
+    /INITIALISED = onLaunch\(args\)\.catch\(error =>\s*recoverModelLoad\(error, restoreOptions, args\.model\)/
+  );
+  const alerts = [];
+  const events = [];
+  const launches = [];
+  const recoverModelLoad = vm.runInNewContext(
+    `${helperSource}; recoverModelLoad;`,
+    {
+      UI: { postMessage: event => events.push(event) },
+      console: { error() {}, warn() {} },
+      generateAlert: alert => alerts.push(alert),
+      onLaunch: async options => launches.push(options.model),
+      terminateWorkers: async () => {},
+    }
+  );
+
+  await assert.doesNotReject(
+    recoverModelLoad(new Error('requested model failed'), { model: 'birdnet' }, 'custom')
+  );
+  assert.deepEqual(launches, ['birdnet']);
+  assert.equal(events.at(-1).event, 'model-load-failed');
+  assert.equal(events.at(-1).restoredModel, 'birdnet');
+  assert.equal(alerts.length, 1);
+
+  await assert.doesNotReject(
+    recoverModelLoad(Object.assign(new Error('cancelled'), { name: 'AbortError' }), { model: 'birdnet' }, 'birdnet+')
+  );
+  assert.equal(events.at(-1).event, 'model-download-cancelled');
+
+  const failedRestore = vm.runInNewContext(
+    `${helperSource}; recoverModelLoad;`,
+    {
+      UI: { postMessage: event => events.push(event) },
+      console: { error() {}, warn() {} },
+      generateAlert: alert => alerts.push(alert),
+      onLaunch: async () => { throw new Error('restore failed'); },
+      terminateWorkers: async () => {},
+    }
+  );
+  await assert.doesNotReject(
+    failedRestore(new Error('requested model failed'), { model: 'birdnet' }, 'custom')
+  );
+  assert.equal(events.at(-1).event, 'model-load-failed');
+  assert.ok(alerts.some(alert => alert.message.includes('restore failed')));
 });
 
 async function printSummary() {

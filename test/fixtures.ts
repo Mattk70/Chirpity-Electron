@@ -79,15 +79,16 @@ export const test = base.extend<Fixtures>({
 
   // The visible UI window, fully loaded (loading screen gone).
   page: async ({ electronApp }, use) => {
-    const exampleFile = await ipcMainInvokeHandler(electronApp, 'getAudio') as string;
-    await stubDialogs(electronApp, exampleFile);
-
     // The first window is the hidden worker; we want index.html.
     const isUi = (w: Page) => w.url().endsWith('index.html');
     await expect
       .poll(() => electronApp.windows().some(isUi), { timeout: 90_000 })
       .toBe(true);
     const page = electronApp.windows().find(isUi)!;
+
+    // Main-process IPC handlers are registered before the UI window is created.
+    const exampleFile = await ipcMainInvokeHandler(electronApp, 'getAudio') as string;
+    await stubDialogs(electronApp, exampleFile);
 
     page.on('pageerror', (e) => console.error(e));
     page.on('console', (m) => console.log(m.text()));

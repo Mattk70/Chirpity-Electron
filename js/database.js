@@ -409,15 +409,15 @@ const createDB = async ({file, diskDB, dbMutex}) => {
 /**
  * Add a model and its labels to a database in one transaction.
  *
- * Built-in models load their bundled labels; custom models use
- * `labelsLocation`. Invalid labels or database failures are rolled back and
- * returned as the error object instead of being thrown.
+ * Built-in models load bundled or downloaded labels as appropriate; custom
+ * models use `labelsLocation`. Invalid labels or database failures are rolled
+ * back and returned as the error object instead of being thrown.
  *
  * @param {Object} options - Model registration options.
  * @param {string} options.model - Model name stored in the database.
  * @param {Object} [options.db=diskDB] - Database that receives the model and species rows.
  * @param {Object} options.dbMutex - Mutex used to serialize the transaction.
- * @param {string} [options.labelsLocation] - Label file for a custom model.
+ * @param {string} [options.labelsLocation] - Label file for a custom model or downloaded BirdNET+ assets.
  * @returns {Promise<number|Error>} The new model ID, or the transaction error.
  */
 const addNewModel = async ({model, db = diskDB, dbMutex, labelsLocation}) => {
@@ -437,9 +437,8 @@ const addNewModel = async ({model, db = diskDB, dbMutex, labelsLocation}) => {
          "BirdNET_GLOBAL_6K_V2.4_Labels_en.txt");
         const fileContents = readFileSync(labelFile, "utf8");
           labels = fileContents.trim().split(/\r?\n/);
-    } else if (model === "birdnet3") {
-      const labelFile = path.join(__dirname, "BirdNET3",
-         "BirdNET3_geomodel_labels.csv");
+    } else if (model === "birdnet+") {
+      const labelFile = labelsLocation;
       const fileContents = readFileSync(labelFile, "utf8");
       labels = fileContents
               .trim()
@@ -461,7 +460,7 @@ const addNewModel = async ({model, db = diskDB, dbMutex, labelsLocation}) => {
       labels = fileContents.split(/\r?\n/).map(line => line.trim()).filter(line => line.length);
     }
     const perch = model === 'perch v2';
-    const birdNET3 = model === 'birdnet3';
+    const birdNET3 = model === 'birdnet+';
     const splitChar = perch ? '~' : '_'; // Perch uses ~, others use _
     const expectedParts = perch || birdNET3 ? 3 : 2; // Perch labels include Taxon
     // Add Unknown Sp.
