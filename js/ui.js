@@ -8561,6 +8561,15 @@ function generateToast({
   // i18n
   const i18 = i18n.get(i18n.Toasts);
   loadingFiles({hide:true})
+  if (message === "saveBlocked") {
+    const saveErrorVariables = variables || {};
+    variables = {
+      ...saveErrorVariables,
+      filePath: utils.escapeHTML(String(saveErrorVariables.filePath ?? "")),
+      readableError: i18[saveErrorVariables.readableError] || i18.saveBlockedUnknown,
+      errorMessage: utils.escapeHTML(String(saveErrorVariables.errorMessage ?? "")),
+    };
+  }
   if (message === "noFile") {
     // Alow further interactions!!
     STATE.currentFile && (STATE.fileLoaded = true);

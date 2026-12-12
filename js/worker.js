@@ -5169,7 +5169,7 @@ const getResults = async ({
   if (["text", "eBird", "Raven"].includes(format)) {
     await exportData(result, path, format);
   } else if (format === "Audacity") {
-    exportAudacity(result, path);
+    await exportAudacity(result, path);
   } else {
     let count = 0;
     const savingFiles = {
@@ -5303,7 +5303,26 @@ const getResults = async ({
  * @param {Array<Object>} result - Detection results to export, each containing file, position, end, cname, and score.
  * @param {string} directory - Directory where the label track files will be saved.
  */
-function exportAudacity(result, directory) {
+function reportSaveError(filePath, error) {
+  const code = error?.code;
+  const readableError =
+    code === "ENOSPC" || code === "EDQUOT"
+      ? "saveBlockedDiskFull"
+      : ["EBUSY", "EACCES", "EPERM"].includes(code)
+        ? "saveBlockedInUse"
+        : "saveBlockedUnknown";
+  generateAlert({
+    type: "warning",
+    message: "saveBlocked",
+    variables: {
+      filePath,
+      readableError,
+      errorMessage: error?.message || String(error),
+    },
+  });
+}
+
+async function exportAudacity(result, directory) {
   const { writeToPath } = require("@fast-csv/format");
   const groupedResult = result.reduce((acc, item) => {
     // Check if the file already exists as a key in acc
@@ -5320,25 +5339,32 @@ function exportAudacity(result, directory) {
     acc[item.file].push(filteredItem);
     return acc;
   }, {});
-  Object.keys(groupedResult).forEach((file) => {
+  let savedCount = 0;
+  for (const [file, rows] of Object.entries(groupedResult)) {
     const suffix = p.extname(file);
     const filename = p.basename(file, suffix) + ".txt";
     const filePath = p.join(directory, filename);
-    writeToPath(filePath, groupedResult[file], {
-      headers: false,
-      delimiter: "\t",
-    })
-      .on("error", (_err) =>
-        generateAlert({
-          type: "warning",
-          message: "saveBlocked",
-          variables: { filePath },
+    try {
+      await new Promise((resolve, reject) => {
+        writeToPath(filePath, rows, {
+          headers: false,
+          delimiter: "\t",
         })
-      )
-      .on("finish", () => {
-        generateAlert({ message: "goodSave", variables: { filePath } });
+          .once("error", reject)
+          .once("finish", resolve);
       });
-  });
+      savedCount++;
+    } catch (error) {
+      reportSaveError(filePath, error);
+      if (error?.code === "ENOSPC" || error?.code === "EDQUOT") break;
+    }
+  }
+  if (savedCount) {
+    generateAlert({
+      message: "goodAudioExport",
+      variables: { number: savedCount, path: directory },
+    });
+  }
 }
 
 
@@ -5501,13 +5527,7 @@ async function exportData(result, filename, format, headers) {
     writeBOM: format !== "Raven", // Raven doesn't like BOM
     delimiter: format === "Raven" ? "\t" : ",",
   })
-    .on("error", (_err) =>
-      generateAlert({
-        type: "warning",
-        message: "saveBlocked",
-        variables: { filePath },
-      })
-    )
+    .on("error", (error) => reportSaveError(filePath, error))
     .on("finish", () => {
       generateAlert({ message: "goodSave", variables: { filePath } });
     });

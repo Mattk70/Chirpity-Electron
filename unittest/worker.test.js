@@ -12,6 +12,7 @@ const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
 const os = require('os');
+const { EventEmitter } = require('node:events');
 const { pipeline } = require('node:stream/promises');
 const tar = require('tar');
 
@@ -213,6 +214,18 @@ async function runBufferToAudioScenario({
   return { recorded, fsStub, pathStub, samePath };
 }
 
+function getSaveExportFunctions(writeToPath, alerts) {
+  const start = workerContent.indexOf('function reportSaveError(');
+  const end = workerContent.indexOf('/**\n * Export detection or summary records', start);
+  assert.ok(start >= 0 && end > start, 'Worker should define save error and Audacity export functions');
+  const source = workerContent.slice(start, end);
+  return vm.runInNewContext(`${source}\n({ reportSaveError, exportAudacity });`, {
+    require: () => ({ writeToPath }),
+    generateAlert: (alert) => alerts.push(alert),
+    p: path,
+  });
+}
+
 test('bufferToAudio resolves input and destination before ffmpeg starts', async () => {
   const calls = [];
   const result = await runBufferToAudioScenario({
@@ -247,6 +260,102 @@ test('same-path exports render to a temp file and then replace the destination',
   assert.strictEqual(renameCalls[1][0].startsWith('/tmp/.'), true, 'temp export should be placed in the temp directory');
   assert.strictEqual(renameCalls[1][1], '/real/source.wav', 'temp output should be moved into the original destination path');
   assert.ok(result.recorded.savedPath.startsWith('/tmp/.'), 'same-path export should save to a temporary destination before final replacement');
+});
+
+test('reports localized save-error reason keys and preserves the actual error', () => {
+  const alerts = [];
+  const { reportSaveError } = getSaveExportFunctions(() => {}, alerts);
+  const errors = [
+    { code: 'EBUSY', message: 'file is locked' },
+    { code: 'ENOSPC', message: 'no space left on device' },
+    { code: 'EIO', message: 'input/output error' },
+  ];
+
+  for (const error of errors) {
+    reportSaveError('/tmp/labels.txt', error);
+  }
+
+  assert.deepStrictEqual(
+    alerts.map(({ variables }) => [variables.readableError, variables.errorMessage]),
+    [
+      ['saveBlockedInUse', 'file is locked'],
+      ['saveBlockedDiskFull', 'no space left on device'],
+      ['saveBlockedUnknown', 'input/output error'],
+    ],
+  );
+});
+
+test('Audacity label writes are sequential and report one aggregate success', async () => {
+  const alerts = [];
+  let activeWrites = 0;
+  let maxActiveWrites = 0;
+  const completedFiles = [];
+  const { exportAudacity } = getSaveExportFunctions((filePath) => {
+    const stream = new EventEmitter();
+    activeWrites++;
+    maxActiveWrites = Math.max(maxActiveWrites, activeWrites);
+    setTimeout(() => {
+      activeWrites--;
+      completedFiles.push(filePath);
+      stream.emit('finish');
+    }, 5);
+    return stream;
+  }, alerts);
+
+  await exportAudacity([
+    { file: '/audio/one.wav', position: 0, end: 1, cname: 'one', score: 900 },
+    { file: '/audio/two.wav', position: 1, end: 2, cname: 'two', score: 800 },
+    { file: '/audio/three.wav', position: 2, end: 3, cname: 'three', score: 700 },
+  ], '/labels');
+
+  assert.strictEqual(maxActiveWrites, 1, 'Only one output stream should be active at a time');
+  assert.strictEqual(completedFiles.length, 3, 'Export should wait for every output stream to finish');
+  assert.deepStrictEqual(
+    alerts.map(({ message, variables }) => [message, variables.number, variables.path]),
+    [['goodAudioExport', 3, '/labels']],
+  );
+});
+
+test('Audacity export stops after disk-full errors and reports the failed path', async () => {
+  const alerts = [];
+  const attemptedFiles = [];
+  const { exportAudacity } = getSaveExportFunctions((filePath) => {
+    attemptedFiles.push(filePath);
+    const stream = new EventEmitter();
+    setImmediate(() => {
+      const error = new Error('no space left on device');
+      error.code = 'ENOSPC';
+      stream.emit('error', error);
+    });
+    return stream;
+  }, alerts);
+
+  await exportAudacity([
+    { file: '/audio/one.wav', position: 0, end: 1, cname: 'one', score: 900 },
+    { file: '/audio/two.wav', position: 1, end: 2, cname: 'two', score: 800 },
+  ], '/labels');
+
+  assert.deepStrictEqual(attemptedFiles, [path.join('/labels', 'one.txt')], 'Disk-full failure should not trigger further writes');
+  assert.strictEqual(alerts.length, 1);
+  assert.strictEqual(alerts[0].message, 'saveBlocked');
+  assert.strictEqual(alerts[0].variables.readableError, 'saveBlockedDiskFull');
+  assert.strictEqual(alerts[0].variables.filePath, path.join('/labels', 'one.txt'));
+  assert.strictEqual(alerts[0].variables.errorMessage, 'no space left on device');
+});
+
+test('all toast locales include localized save-error reasons', () => {
+  const i18nContent = fs.readFileSync(path.join(process.cwd(), 'js', 'utils', 'i18n.js'), 'utf-8');
+  const toastSource = i18nContent.match(/const Toasts = \{[\s\S]*?\n\};/)?.[0];
+  assert.ok(toastSource, 'i18n.js should define the toast translations');
+  const toasts = vm.runInNewContext(`(${toastSource.replace(/^const Toasts = /, '').replace(/;\s*$/, '')})`);
+  const locales = ['da', 'de', 'en', 'es', 'fr', 'ja', 'nl', 'pt', 'ru', 'sv', 'zh'];
+
+  for (const locale of locales) {
+    assert.ok(toasts[locale].saveBlocked.includes('${errorMessage}'), `${locale} should show the write error`);
+    for (const key of ['saveBlockedInUse', 'saveBlockedDiskFull', 'saveBlockedUnknown']) {
+      assert.ok(toasts[locale][key], `${locale} should translate ${key}`);
+    }
+  }
 });
 
 // Test Suite 2: Required Dependencies
