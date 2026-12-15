@@ -11,6 +11,7 @@ const {
   ipcMain,
   MessageChannelMain,
   BrowserWindow,
+  screen,
   powerSaveBlocker,
 } = require("electron");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
@@ -410,6 +411,80 @@ ipcMain.handle('getInstallInfo', (_e, date) => getInstallInfo(date));
 let mainWindow;
 let workerWindow;
 
+function getVisibleWindowBounds(bounds) {
+  if (
+    !Number.isFinite(bounds.x) ||
+    !Number.isFinite(bounds.y) ||
+    !Number.isFinite(bounds.width) ||
+    !Number.isFinite(bounds.height)
+  ) {
+    return bounds;
+  }
+
+  const windowCenter = {
+    x: bounds.x + bounds.width / 2,
+    y: bounds.y + bounds.height / 2,
+  };
+  const isOnConnectedDisplay = screen.getAllDisplays().some(({ bounds: displayBounds }) =>
+    windowCenter.x >= displayBounds.x &&
+    windowCenter.x < displayBounds.x + displayBounds.width &&
+    windowCenter.y >= displayBounds.y &&
+    windowCenter.y < displayBounds.y + displayBounds.height
+  );
+  if (isOnConnectedDisplay) {
+    return bounds;
+  }
+
+  const { workArea } = screen.getPrimaryDisplay();
+  const width = Math.min(bounds.width, workArea.width);
+  const height = Math.min(bounds.height, workArea.height);
+  return {
+    ...bounds,
+    width,
+    height,
+    x: Math.round(workArea.x + (workArea.width - width) / 2),
+    y: Math.round(workArea.y + (workArea.height - height) / 2),
+  };
+}
+
+function moveWindowToConnectedDisplay(win) {
+  log.info("moveWindowToConnectedDisplay called");
+  if (!win || win.isDestroyed()) {
+    return;
+  }
+
+  const bounds = win.getBounds();
+  const visibleBounds = getVisibleWindowBounds(bounds);
+  if (
+    visibleBounds.x === bounds.x &&
+    visibleBounds.y === bounds.y &&
+    visibleBounds.width === bounds.width &&
+    visibleBounds.height === bounds.height
+  ) {
+    return;
+  }
+
+  if (win.isFullScreen()) {
+    win.once("leave-full-screen", () => {
+      if (!win.isDestroyed()) {
+        win.setBounds(visibleBounds);
+        win.setFullScreen(true);
+      }
+    });
+    win.setFullScreen(false);
+  } else if (win.isMaximized()) {
+    win.once("unmaximize", () => {
+      if (!win.isDestroyed()) {
+        win.setBounds(visibleBounds);
+        win.maximize();
+      }
+    });
+    win.unmaximize();
+  } else {
+    win.setBounds(visibleBounds);
+  }
+}
+
 async function windowStateKeeper(windowName) {
   let window, windowState;
   async function setBounds() {
@@ -425,6 +500,7 @@ async function windowStateKeeper(windowName) {
         height: 768,
       };
     }
+    windowState = getVisibleWindowBounds(windowState);
   }
   async function saveState() {
     if (!windowState.isMaximized) {
@@ -438,7 +514,14 @@ async function windowStateKeeper(windowName) {
   }
   function track(win) {
     window = win;
-    ["resize", "move", "maximize", "unmaximize"].forEach((event) => {
+    [
+      "resize",
+      "move",
+      "maximize",
+      "unmaximize",
+      "enter-full-screen",
+      "leave-full-screen",
+    ].forEach((event) => {
       win.on(event, saveState);
     });
   }
@@ -568,7 +651,6 @@ if (!gotTheLock) {
 
 // This method will be called when Electron has finished loading
 app.whenReady().then(async () => {
-  console.log("App is ready, resources path is ", process.resourcesPath);
   // Update the userData path for portable app
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     app.setPath(
@@ -616,6 +698,11 @@ app.whenReady().then(async () => {
     }
     
     DEBUG && console.log('CI mode' , process.env.CI)
+
+    screen.on("display-removed", () => {
+      moveWindowToConnectedDisplay(mainWindow);
+      moveWindowToConnectedDisplay(workerWindow);
+    });
 
     await createWorker();
     await createWindow();
