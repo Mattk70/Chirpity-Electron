@@ -219,6 +219,8 @@ class PredictionWritable extends Writable {
 
     this.inFlight = 0; 
     this.pendingCallbacks = [];
+    this.failed = false;
+    this.failureError = null;
 
     this._completedSinceLastCheck = 0;
     this._totalDuration = 0;
@@ -239,6 +241,11 @@ class PredictionWritable extends Writable {
   }
 
   _sendBatch(batch, batchIndex, callback) {
+    if (this.failed) {
+      callback(this.failureError);
+      return;
+    }
+
     if (this.inFlight >= this.concurrency) {
       this.pendingCallbacks.push(() => this._sendBatch(batch, batchIndex, callback));
       return;
@@ -254,10 +261,20 @@ class PredictionWritable extends Writable {
     const file = batch[0].file;
     const endTime = batch[0].endTime;
 
-    this.sendToModel(channelData, chunkStarts, file, endTime, batchIndex)
-      .catch(e => {
-        if (!["Prediction aborted", "Queue cancelled"].includes(e.message)) {
-          console.error("Error in sendToModel", e);
+    Promise.resolve()
+      .then(() =>
+        this.sendToModel(channelData, chunkStarts, file, endTime, batchIndex)
+      )
+      .catch(error => {
+        const predictionError = new Error(
+          typeof error?.message === "string" ? error.message : String(error)
+        );
+        predictionError.code = "PREDICTION_SEND_FAILED";
+        predictionError.cause = error;
+        if (!this.failed) {
+          this.failed = true;
+          this.failureError = predictionError;
+          this.destroy(predictionError);
         }
       })
       .finally(() => {
@@ -265,10 +282,10 @@ class PredictionWritable extends Writable {
         this._completedSinceLastCheck++;
         this._totalDuration += Date.now() - t0;
 
-        if (this.pendingCallbacks.length > 0) {
+        if (!this.failed && this.pendingCallbacks.length > 0) {
           const next = this.pendingCallbacks.shift();
           next();
-        } else if (this.finalCallback && this.inFlight === 0) {
+        } else if (!this.failed && this.finalCallback && this.inFlight === 0) {
           this.finalCallback();
         }
       });

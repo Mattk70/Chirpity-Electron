@@ -3023,9 +3023,31 @@ async function processAudio(
       console.info("Prediction aborted", `After ${(Date.now() - predictionStart)/1000} seconds`);
       return;
     }
+    if (err.code === "PREDICTION_SEND_FAILED") {
+      abortPredictionRun(err);
+    }
     throw err; // real error
   }
   DEBUG && console.log("All chunks processed for", file);
+}
+
+function abortPredictionRun(error) {
+  const run = STATE.currentRun;
+  if (!run || run.cancelled) return;
+
+  run.cancelled = true;
+  console.error("Error in sendToModel", error.cause || error);
+  generateAlert({
+    type: "error",
+    message: "predictionFailed",
+    variables: {
+      error: String(error.cause?.message ?? error.cause ?? error.message ?? error),
+    },
+  });
+  run.abortController.abort();
+  STATE.workerQueue?.cancelAll("Prediction aborted");
+  QUEUE.moveAll(["pending", "inProgress"], "complete");
+  UI.postMessage({ event: "analysis-complete", quiet: true });
 }
 
 
@@ -4711,6 +4733,7 @@ async function processNextFile({
   start = undefined,
   end = undefined
 } = {}) {
+  if (STATE.currentRun?.cancelled) return;
   const files = QUEUE.getAllPaths('pending');
   if (files.length === 0) {
     if (QUEUE.getSize('inProgress') === 0) {
@@ -4740,6 +4763,7 @@ async function processNextFile({
       });
     }
   });
+  if (STATE.currentRun?.cancelled) return;
   if (found) {
     STATE.lastProcessedBatch[file] = -1;
     let boundaries = [];
@@ -4756,6 +4780,7 @@ async function processNextFile({
       batchesToSend[file] = getBatchesToSend(end - start - EPSILON);
     }
     for (let i = 0; i < boundaries.length; i++) {
+      if (STATE.currentRun?.cancelled) return;
       const { start, end } = boundaries[i];
       if (start === null || start === end) {
         // Nothing to do for this file
@@ -4787,6 +4812,7 @@ async function processNextFile({
         try {
           await getPredictBuffers({ file, start, end });
         } catch (error) {
+          if (STATE.currentRun?.cancelled) return;
           console.warn(error);
           updateQueue(file);
           return; // stop processing this file after queue advancement

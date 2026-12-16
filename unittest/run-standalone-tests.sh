@@ -50,6 +50,15 @@ else
     total_failed=$((total_failed + 1))
 fi
 
+echo -e "${CYAN}Running Stream Tests...${NC}"
+if node unittest/streams.test.js; then
+    echo -e "${GREEN}Stream tests PASSED${NC}"
+    total_passed=$((total_passed + 1))
+else
+    echo -e "${RED}Stream tests FAILED${NC}"
+    total_failed=$((total_failed + 1))
+fi
+
 echo -e "${CYAN}Running Metadata Tests...${NC}"
 if node unittest/metadata-standalone.test.js; then
     echo -e "${GREEN}Metadata tests PASSED${NC}"

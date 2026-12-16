@@ -4684,7 +4684,10 @@ function onAnalysisComplete({ quiet }) {
   STATE.analysisDone = true;
   disableSettingsDuringAnalysis(false);
   STATE.diskHasRecords && utils.enableMenuItem(["explore", "charts"]);
-  if (quiet) return;
+  if (quiet) {
+    displayProgress({percent: 100, text:''});
+    return;
+  }
   // DIAGNOSTICS:
   t1_analysis = Date.now();
   const analysisTime = ((t1_analysis - t0_analysis) / 1000).toFixed(2);
@@ -8561,7 +8564,12 @@ function generateToast({
   // i18n
   const i18 = i18n.get(i18n.Toasts);
   loadingFiles({hide:true})
-  if (message === "saveBlocked") {
+  if (message === "predictionFailed") {
+    variables = {
+      ...variables,
+      error: utils.escapeHTML(String(variables?.error ?? "")),
+    };
+  } else if (message === "saveBlocked") {
     const saveErrorVariables = variables || {};
     variables = {
       ...saveErrorVariables,

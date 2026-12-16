@@ -351,11 +351,18 @@ test('all toast locales include localized save-error reasons', () => {
   const locales = ['da', 'de', 'en', 'es', 'fr', 'ja', 'nl', 'pt', 'ru', 'sv', 'zh'];
 
   for (const locale of locales) {
+    assert.ok(toasts[locale].predictionFailed.includes('${error}'), `${locale} should show the prediction error`);
     assert.ok(toasts[locale].saveBlocked.includes('${errorMessage}'), `${locale} should show the write error`);
     for (const key of ['saveBlockedInUse', 'saveBlockedDiskFull', 'saveBlockedUnknown']) {
       assert.ok(toasts[locale][key], `${locale} should translate ${key}`);
     }
   }
+});
+
+test('prediction failure toast includes the escaped error detail', () => {
+  const uiContent = fs.readFileSync(path.join(process.cwd(), 'js', 'ui.js'), 'utf-8');
+  assert.match(workerContent, /message: "predictionFailed",[\s\S]*?error: String\(error\.cause\?\.message/);
+  assert.match(uiContent, /message === "predictionFailed"[\s\S]*?utils\.escapeHTML\(String\(variables\?\.error/);
 });
 
 // Test Suite 2: Required Dependencies
