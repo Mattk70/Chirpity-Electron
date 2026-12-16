@@ -343,7 +343,7 @@ test('Audacity export stops after disk-full errors and reports the failed path',
   assert.strictEqual(alerts[0].variables.errorMessage, 'no space left on device');
 });
 
-test('all toast locales include localized save-error reasons', () => {
+test('all toast locales include required localized messages', () => {
   const i18nContent = fs.readFileSync(path.join(process.cwd(), 'js', 'utils', 'i18n.js'), 'utf-8');
   const toastSource = i18nContent.match(/const Toasts = \{[\s\S]*?\n\};/)?.[0];
   assert.ok(toastSource, 'i18n.js should define the toast translations');
@@ -351,12 +351,18 @@ test('all toast locales include localized save-error reasons', () => {
   const locales = ['da', 'de', 'en', 'es', 'fr', 'ja', 'nl', 'pt', 'ru', 'sv', 'zh'];
 
   for (const locale of locales) {
+    assert.ok(toasts[locale].modelNotReady, `${locale} should translate the model-not-ready message`);
     assert.ok(toasts[locale].predictionFailed.includes('${error}'), `${locale} should show the prediction error`);
     assert.ok(toasts[locale].saveBlocked.includes('${errorMessage}'), `${locale} should show the write error`);
     for (const key of ['saveBlockedInUse', 'saveBlockedDiskFull', 'saveBlockedUnknown']) {
       assert.ok(toasts[locale][key], `${locale} should translate ${key}`);
     }
   }
+});
+
+test('model readiness warning uses its localized toast key', () => {
+  const uiContent = fs.readFileSync(path.join(process.cwd(), 'js', 'ui.js'), 'utf-8');
+  assert.match(uiContent, /type: "warning",\s*message: "modelNotReady"/);
 });
 
 test('prediction failure toast includes the escaped error detail', () => {

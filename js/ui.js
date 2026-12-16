@@ -1767,7 +1767,7 @@ function postAnalyseMessage(args) {
       request.cancelled = true;
       generateToast({
         type: "warning",
-        message: "Model is not ready. Please wait for it to finish loading.",
+        message: "modelNotReady",
       });
       return;
     }
