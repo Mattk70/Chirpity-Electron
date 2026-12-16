@@ -118,12 +118,12 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '24.18.0'
+          node-version: '24.22.3'
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.14
         uses: actions/setup-python@v6
         with:
-          python-version: '3.12.x'
+          python-version: '3.14.x'
 
       - name: Install dependencies
         # npm audit fix is intentionally omitted: it mutates package-lock.json at

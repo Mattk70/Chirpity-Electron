@@ -43,15 +43,22 @@ const { pipeline } = require("stream/promises");
 const dbMutex = new Mutex();
 const DATASET = false;
 let DEBUG;
+const IS_APPLE_SILICON = process.platform === "darwin" && process.arch === "arm64";
 let SEEN_MODEL_READY = false;
+let READY_MODEL_WORKERS = new Set();
+let modelAssetsResolve;
+let modelAssetsReject;
 let METADATA = {};
 let index = 0, predictionStart;
 let sampleRate; // Should really make this a property of the model
 let predictWorkers = [];
 let modelLoadGeneration = 0;
+let modelDownloadWorker = null;
 let UI;
 let initialiseResolve;
 let initialiseReject;
+let modelRuntimeResolve;
+let modelRuntimeReject;
 const i18nFiles = {
   en: ["file", "files"],
   fr: ["fichier", "fichiers"],
@@ -300,9 +307,9 @@ function resolveDatabaseFile(path) {
 /**
  * Initialize or create the archive SQLite database, ensure schema and indices are current, and populate model-to-species ID mappings.
  *
- * Performs schema migrations and maintenance, aligns labels when a modelPath is provided, and notifies the UI about translation needs or existing records.
+ * Performs schema migrations and maintenance, aligns labels using modelPath, and notifies the UI about translation needs or existing records.
  *
- * @param {string} [modelPath] - Path to the active model folder; when provided, its `labels.txt` is used to align database labels.
+ * @param {string} [modelPath] - Active model folder; BirdNET+ uses its downloaded labels CSV, while custom models use `labels.txt`.
  * @returns {sqlite3.Database} The opened or newly created archive database instance.
  */
 async function loadDB(modelPath) {
@@ -347,7 +354,9 @@ async function loadDB(modelPath) {
     DEBUG && console.log("Opened and cleaned disk db " + file);
   }
   const labelsFile = 'labels.txt';
-  const labelsLocation = modelPath ? p.join(modelPath, labelsFile) : null;
+  const labelsLocation = model === "birdnet+"
+    ? p.join(modelPath, "BirdNET+_V3.0_Global_12K_Labels.csv")
+    : modelPath ? p.join(modelPath, labelsFile) : null;
   [modelID, needsTranslation] = await mergeDbIfNeeded({diskDB, model, appPath, dbMutex, labelsLocation });
   try {
     const user_version_row = await diskDB.getAsync(`SELECT version FROM schema_version`);
@@ -427,6 +436,46 @@ async function setLabelState({ regenerate }) {
   UI.postMessage({ event: "labels", labels: STATE.filteredLabels });
 }
 
+async function upsertTag(tag) {
+  const databases = [...new Set([memoryDB, diskDB].filter(Boolean))];
+  if (!databases.length) return;
+
+  await dbMutex.lock();
+  try {
+    const sameNameRows = await Promise.all(
+      databases.map(db => db.getAsync("SELECT id FROM tags WHERE name = ?", tag.name))
+    );
+    const oldNameRows = tag.oldName && tag.oldName !== tag.name
+      ? await Promise.all(
+        databases.map(db => db.getAsync("SELECT id FROM tags WHERE name = ?", tag.oldName))
+      )
+      : [];
+    let tagID = oldNameRows.find(Boolean)?.id ?? sameNameRows.find(Boolean)?.id;
+
+    if (tagID === undefined) {
+      const maxIDRows = await Promise.all(
+        databases.map(db => db.getAsync("SELECT COALESCE(MAX(id), -1) AS id FROM tags"))
+      );
+      tagID = Math.max(-1, ...maxIDRows.map(row => Number(row?.id ?? -1))) + 1;
+    }
+
+    await Promise.all(databases.map(async (db, index) => {
+      if (sameNameRows[index]) return;
+      if (oldNameRows[index]) {
+        await db.runAsync(
+          "UPDATE tags SET name = ? WHERE id = ?",
+          tag.name,
+          oldNameRows[index].id
+        );
+        return;
+      }
+      await db.runAsync("INSERT OR IGNORE INTO tags (id, name) VALUES (?, ?)", tagID, tag.name);
+    }));
+  } finally {
+    dbMutex.unlock();
+  }
+}
+
 
 /**
  * Dispatches worker messages by action and performs the corresponding application operation, sending back UI events as needed.
@@ -438,15 +487,22 @@ async function handleMessage(e) {
   const args = e.data;
   const action = args.action;
   DEBUG && console.log("message received", action);
-  if (! ["_init_", "update-state","create message port"].includes(action)) {
+  if (! ["_init_", "update-state", "create message port", "cancel-model-download"].includes(action)) {
     // Wait until _init_ or onLaunch completes before processing other messages
     await INITIALISED;
   }
   switch (action) {
+    case "cancel-model-download": {
+      if (modelDownloadWorker !== null) {
+        predictWorkers[modelDownloadWorker]?.postMessage({ message: "cancel-model-download" });
+      }
+      break;
+    }
     case "_init_": {
       let { model, batchSize, threads, backend, list, modelPath, windowSize } = args;
       const t0 = Date.now();
       STATE.detect.backend = backend;
+      const restoreOptions = getModelRestoreOptions(args);
       try {
         await (async () => {
           LIST_WORKER = await spawnListWorker().catch(error => console.warn('Otherwise unhandled error spawning listworker', error.message));
@@ -461,8 +517,19 @@ async function handleMessage(e) {
               windowSize
             });
           } catch (e) {
-            generateAlert({message: `Model ${model} failed to load.`})
-            console.warn (`Model ${model} failed to load with ${backend} backend`, e.message || e)
+            if (e.name === "AbortError") {
+              await terminateWorkers();
+              await onLaunch(restoreOptions);
+              UI.postMessage({
+                event: "model-download-cancelled",
+                restoredModel: restoreOptions.model,
+              });
+            } else {
+              if (e.code !== "INSUFFICIENT_MODEL_DISK_SPACE") {
+                generateAlert({message: `Model ${model} failed to load.`});
+              }
+              console.warn (`Model ${model} failed to load with ${backend} backend`, e.message || e)
+            }
           }
         })();  
         initialiseResolve();        // resolve INITIALISED
@@ -490,14 +557,16 @@ async function handleMessage(e) {
       break;
     } 
     case "change-batch-size": {
-      BATCH_SIZE = args.batchSize;
+      BATCH_SIZE = IS_APPLE_SILICON && STATE.model === "birdnet+"
+        ? 16
+        : args.batchSize;
       await onAbort({});
       await resetEstimates();
       break;
     }
     case "change-threads": {
       const threads = args.threads;
-      const onnxGPU = ['birdnet3', 'perch v2'].includes(STATE.model) && STATE.detect.backend === 'webgpu';
+      const onnxGPU = ['birdnet+', 'perch v2'].includes(STATE.model) && STATE.detect.backend === 'webgpu';
       if (onnxGPU) return; // ONNX GPU models only work with 1 thread
       const delta = threads - predictWorkers.length;
       if (delta > 0) {
@@ -517,7 +586,9 @@ async function handleMessage(e) {
       break;
     }
     case "change-window-size": {
-      WINDOW_SIZE = args.windowSize;
+      WINDOW_SIZE = IS_APPLE_SILICON && STATE.model === "birdnet+"
+        ? 3
+        : args.windowSize;
       predictWorkers.forEach(worker => worker.postMessage({ message: "change-window-size", windowSize: WINDOW_SIZE }));
       resetEstimates();
       break;
@@ -663,7 +734,7 @@ async function handleMessage(e) {
       break;
     }
     case "get-tags": {
-      const result = await diskDB.allAsync("SELECT id, name FROM tags");
+      const result = await diskDB.allAsync("SELECT id, name FROM tags ORDER BY id");
       UI.postMessage({ event: "tags", tags: result, init: true });
       break;
     }
@@ -673,10 +744,9 @@ async function handleMessage(e) {
           .map(id => Number(id))
           .filter(id => Number.isInteger(id));
         if (!fileIDs.length) break;
-        const placeholders = fileIDs.map(() => "?").join(",");
         const result = await diskDB.runAsync(
-          "DELETE FROM files WHERE id IN (" + placeholders + ")",
-          ...fileIDs
+          "DELETE FROM files WHERE id IN (SELECT value FROM json_each(?))",
+          JSON.stringify(fileIDs)
         );
         if (result?.changes) {
           const numberOfFiles = result.changes;
@@ -702,20 +772,19 @@ async function handleMessage(e) {
         if (!fileIDs.length) break;
         const oldValue = args.oldValue;
         const newValue = args.newValue;
-        const placeholders = fileIDs.map(() => "?").join(",");
         const sql = `UPDATE files SET name = REPLACE(name, ?, ?)
-            WHERE id IN (${placeholders})
+            WHERE id IN (SELECT value FROM json_each(?))
               AND instr(name, ?) > 0`;
         const diskSql = `UPDATE disk.files SET name = REPLACE(name, ?, ?)
-            WHERE id IN (${placeholders})
+            WHERE id IN (SELECT value FROM json_each(?))
               AND instr(name, ?) > 0`;
 
         let result;
         await dbMutex.lock();
         try {
           await memoryDB.runAsync("BEGIN");
-          const diskResult = await memoryDB.runAsync(diskSql, oldValue, newValue, ...fileIDs, oldValue);
-          const memoryResult = await memoryDB.runAsync(sql, oldValue, newValue, ...fileIDs, oldValue);
+          const diskResult = await memoryDB.runAsync(diskSql, oldValue, newValue, JSON.stringify(fileIDs), oldValue);
+          const memoryResult = await memoryDB.runAsync(sql, oldValue, newValue, JSON.stringify(fileIDs) , oldValue);
 
           if (diskResult.changes !== memoryResult.changes) {
             throw new Error(
@@ -771,15 +840,8 @@ async function handleMessage(e) {
     case "update-tag": {
       try {
         const tag = args.alteredOrNew;
-        if (tag?.name) {
-          const query = await STATE.db.runAsync(
-            `INSERT INTO tags (id, name) VALUES (?, ?)
-            ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
-            tag.id,
-            tag.name
-          );
-        }
-        const result = await STATE.db.allAsync("SELECT id, name FROM tags");
+        if (tag?.name) await upsertTag(tag);
+        const result = await STATE.db.allAsync("SELECT id, name FROM tags ORDER BY id");
         UI.postMessage({ event: "tags", tags: result, init: false });
       } catch (error) {
         generateAlert({ message: `Tag update failed: ${error.message}` });
@@ -802,6 +864,7 @@ async function handleMessage(e) {
     }
     case "load-model": {
       modelLoadGeneration++;
+      const restoreOptions = getModelRestoreOptions(args);
       const run = STATE.currentRun;
       if (run) {
         run.cancelled = true;
@@ -809,7 +872,10 @@ async function handleMessage(e) {
         STATE.workerQueue?.cancelAll("Prediction aborted");
       }      
       await terminateWorkers();
-      INITIALISED = await onLaunch(args);
+      INITIALISED = onLaunch(args).catch(error =>
+        recoverModelLoad(error, restoreOptions, args.model)
+      );
+      await INITIALISED;
       await resetEstimates();
       break;
     }
@@ -975,6 +1041,60 @@ async function handleMessage(e) {
       UI.postMessage("Worker communication lines open");
     }
   }
+}
+
+async function recoverModelLoad(error, restoreOptions, requestedModel) {
+  const cancelled = error.name === "AbortError";
+  if (!cancelled) {
+    if (error.code !== "INSUFFICIENT_MODEL_DISK_SPACE") {
+      generateAlert({ message: `Model ${requestedModel} failed to load.` });
+    }
+    console.warn(`Model ${requestedModel} failed to load`, error.message || error);
+  }
+
+  try {
+    await terminateWorkers();
+  } catch (recoveryError) {
+    console.error("Could not stop workers after model load failure:", recoveryError);
+  }
+  try {
+    await onLaunch(restoreOptions);
+  } catch (recoveryError) {
+    console.error(`Could not restore model ${restoreOptions.model}:`, recoveryError);
+    generateAlert({
+      type: "error",
+      message: `Could not restore model ${restoreOptions.model}: ${recoveryError.message}`,
+    });
+  }
+
+  UI.postMessage({
+    event: cancelled ? "model-download-cancelled" : "model-load-failed",
+    restoredModel: restoreOptions.model,
+  });
+}
+
+function getModelRestoreOptions(requestedOptions) {
+  if (
+    STATE.model &&
+    STATE.model !== requestedOptions.model &&
+    predictWorkers.length
+  ) {
+    return {
+      model: STATE.model,
+      batchSize: BATCH_SIZE,
+      threads: predictWorkers.length || NUM_WORKERS || 1,
+      backend: STATE.detect.backend,
+      modelPath: STATE.modelPath,
+      windowSize: WINDOW_SIZE,
+    };
+  }
+  return {
+    model: "birdnet",
+    batchSize: 8,
+    threads: requestedOptions.threads || 1,
+    backend: "tensorflow",
+    windowSize: 3,
+  };
 }
 
 ipcRenderer.on("new-client", async (event) => {
@@ -1250,7 +1370,7 @@ async function onChangeMode(mode) {
 /**
  * Initialize application state, databases, and prediction workers for the specified model.
  *
- * Loads or creates the disk and memory databases as needed, sets the runtime sample rate and detection backend, updates global STATE with model and database info, regenerates label state, and spawns prediction workers.
+ * Loads or creates the disk and memory databases as needed, sets the runtime sample rate and detection backend, updates global STATE with model and database info, regenerates label state, and waits for prediction workers to finish loading.
  *
  * @param {Object} options - Launch configuration.
  * @param {string} [options.model="chirpity"] - Model identifier; determines sample rate and which labels/species to load.
@@ -1269,7 +1389,13 @@ async function onLaunch({
   modelPath,
   windowSize = 3
 }) {
+  if (IS_APPLE_SILICON && model === "birdnet+") {
+    backend = "webgpu";
+    batchSize = 16;
+    windowSize = 3;
+  }
   SEEN_MODEL_READY = false;
+  READY_MODEL_WORKERS = new Set();
   LIST_CACHE = {};
   const sampleRates = {
     chirpity: 24_000,
@@ -1298,11 +1424,40 @@ async function onLaunch({
     await resetEstimates();
   }
 
+  const modelRuntimeReady = new Promise((resolve, reject) => {
+    modelRuntimeResolve = resolve;
+    modelRuntimeReject = reject;
+  });
+  modelRuntimeReady.catch(() => {});
+
   sampleRate = sampleRates[model] || 48_000;
   STATE.detect.backend = backend;
   BATCH_SIZE = batchSize;
 
   STATE.update({ model, modelPath });
+  let modelAssetsReady;
+  if (model === "birdnet+") {
+    modelAssetsReady = new Promise((resolve, reject) => {
+      modelAssetsResolve = resolve;
+      modelAssetsReject = reject;
+    });
+  }
+  const onnxGPU = (perch || ['birdnet+'].includes(model))
+    && STATE.detect.backend === 'webgpu';
+  threads = onnxGPU ? 1 : threads;
+  if (modelAssetsReady) {
+    spawnPredictWorkers(model, batchSize, threads);
+    modelPath = await modelAssetsReady;
+    if (!modelPath) {
+      throw new Error("BirdNET+ model download completed without a cache directory");
+    }
+    STATE.update({ modelPath });
+  }
+  UI.postMessage({
+    event: "model-assets-path",
+    model,
+    path: model === "birdnet+" ? modelPath : null,
+  });
   const result = await diskDB?.getAsync('SELECT id FROM models WHERE NAME = ?', model)
   if (!result){
     // The model isn't in the db
@@ -1314,18 +1469,26 @@ async function onLaunch({
   if (!memoryDB || !(combine || merge)){
     memoryDB = await createDB({file: null, diskDB, dbMutex}); // create new memoryDB
   } else if (!result){
-    const labelsLocation = modelPath ? p.join(modelPath, 'labels.txt') : null;
-    addNewModel({model, db:memoryDB, dbMutex, labelsLocation}).then(modelID => {
-      checkNewModel(modelID)
-    });
+    const labelsLocation = model === "birdnet+"
+      ? p.join(modelPath, "BirdNET+_V3.0_Global_12K_Labels.csv")
+      : modelPath ? p.join(modelPath, 'labels.txt') : null;
+    const modelID = await addNewModel({model, db:memoryDB, dbMutex, labelsLocation});
+    checkNewModel(modelID);
   }
   const db = STATE.mode === 'analyse'
     ? memoryDB
     : diskDB;
   STATE.update({ db });
-  const onnxGPU = (perch || STATE.model === 'birdnet3') && STATE.detect.backend === 'webgpu';
-  threads = onnxGPU ? 1 : threads;
-  spawnPredictWorkers(model, batchSize, threads);
+  if (!modelAssetsReady) spawnPredictWorkers(model, batchSize, threads);
+  await modelRuntimeReady;
+}
+
+function settleModelRuntime(error) {
+  const settle = error ? modelRuntimeReject : modelRuntimeResolve;
+  modelRuntimeResolve = null;
+  modelRuntimeReject = null;
+  if (error) settle?.(error);
+  else settle?.();
 }
 
 /**
@@ -1602,8 +1765,6 @@ const getFilesInDirectory = async (dir) => {
   return files;
 };
 
-const prepParams = (list) => "?".repeat(list.length).split("").join(",");
-
 /**
  * Constructs an SQL filter clause and parameter list for file record queries based on date range and application mode.
  *
@@ -1753,8 +1914,8 @@ async function addQueryQualifiers(stmt, params, range, caller) {
     (stmt += SQLtext), params.push(...fileParams);
   }
   if (labelFilters.length) {
-    stmt += ` AND tagID in (${prepParams(labelFilters)}) `;
-    params.push(...labelFilters);
+    stmt += ` AND tagID in (SELECT value FROM json_each(?)) `;
+    params.push(JSON.stringify(labelFilters));
   }
   if (selection && caller === 'results') {
     // Only ever 1 file in Queue
@@ -1876,7 +2037,7 @@ const prepResultsStatement = async (
     score,
     duration, 
     filestart, 
-    file, 
+    file,
     archiveName,
     fileID,
     position, 
@@ -2016,7 +2177,9 @@ async function updateMetadata(fileNames) {
  */
 const resetEmbeddings = async () =>{
   STATE.queryMetadata = undefined;
-  const dim = STATE.model === 'perch v2' ? 1536 : STATE.model === 'birdnet3' ? 1280 : 1024;
+  const dim = STATE.model === 'perch v2' 
+    ? 1536 
+    : ['birdnet+'].includes(STATE.model) ? 1280 : 1024;
   await createEmbeddingTable(memoryDB, tempPath, dim);
 }
 async function getEmbedding({file,cname, sname, max, threshold, queryRegion }){
@@ -2079,6 +2242,7 @@ async function onAnalyse({
   STATE.nextExpectedIndex = Object.create(null), 
   STATE.detectionRunning = Object.create(null),
   STATE.lastProcessedBatch = Object.create(null);
+  STATE.summaryRunning = false;
 
   predictionsReceived = {};
   batchesToSend = {};
@@ -2759,9 +2923,12 @@ const setMetadata = async ({ file, source_file = file }) => {
 };
 
 
-const getPredictBuffers = async ({ file = "", start = 0, end = undefined }) => {
+const getPredictBuffers = async ({ file = "", start = 0, end = undefined, run }) => {
+  const isCurrentRun = () => Boolean(run && STATE.currentRun === run && !run.cancelled);
+  if (!isCurrentRun()) return;
   if (!fs.existsSync(file)) {
     const found = await getWorkingFile(file);
+    if (!isCurrentRun()) return;
     if (!found) {
       QUEUE.setStatus(file, 'missing');
       throw new Error(`File unavailable for prediction: ${file}`);
@@ -2795,7 +2962,8 @@ const getPredictBuffers = async ({ file = "", start = 0, end = undefined }) => {
     return;
   }
 
-  await processAudio(file, start, end);
+  if (!isCurrentRun()) return;
+  await processAudio(file, start, end, run);
 };
 
 /**
@@ -2806,13 +2974,17 @@ const getPredictBuffers = async ({ file = "", start = 0, end = undefined }) => {
  * @param {string} file - Path to the audio file to process.
  * @param {number} start - Start time in seconds for extraction (may be adjusted slightly to compensate encoder padding).
  * @param {number} endTime - End time in seconds for extraction.
+ * @param {Object} run - The analysis run that owns this audio processing task.
  * @returns {Promise<void>} Resolves when all audio chunks for the requested range have been prepared and queued for prediction.
  */
 async function processAudio(
   file,
   start,
-  endTime
+  endTime,
+  run
 ) {
+  const isCurrentRun = () => Boolean(run && STATE.currentRun === run && !run.cancelled);
+  if (!isCurrentRun()) return;
   let remainingTrimSeconds = 0;
   if (!(file.toLowerCase().endsWith(".wav") || file.toLowerCase().endsWith(".flac"))) { 
     const adjustment = 0.05; 
@@ -2823,6 +2995,7 @@ async function processAudio(
     }
   const additionalFilters = STATE.filters.sendToModel ? setAudioFilters() : [];
   const command = await setupFfmpegCommand({ file, start, end:endTime, sampleRate, additionalFilters, });
+  if (!isCurrentRun()) return;
   
   const prepareAudio = new PCMChunker({
     sampleRate,
@@ -2834,13 +3007,14 @@ async function processAudio(
     trimSeconds: remainingTrimSeconds,
     alertFn: generateAlert,
     onComplete: (bytes) => {
+      if (!isCurrentRun()) return;
       const durationMeasured = bytes / (2 * sampleRate);
       updateBatches(file, durationMeasured, start, endTime);
     }
   });
 
   const workerQueue = STATE.workerQueue;
-  const sendToModel = createPredictSender(workerQueue);
+  const sendToModel = createPredictSender(workerQueue, run);
   // As there is a queue per file, we don't want the concurrency across all queues
   // to exceed 2x the number of workers
   const concurrency = Math.max(2, Math.round(predictWorkers.length / QUEUE.getSize()));
@@ -2852,7 +3026,7 @@ async function processAudio(
       command.pipe(), // ffmpeg stdout
       prepareAudio,   // PCM → channelData objects
       bufferAndSend,   // Buffer channelData objects, send to model
-      { signal: STATE.currentRun.abortController.signal }
+      { signal: run.abortController.signal }
     )
   } catch (err) {
     if (err.name === "AbortError") {
@@ -2860,9 +3034,30 @@ async function processAudio(
       console.info("Prediction aborted", `After ${(Date.now() - predictionStart)/1000} seconds`);
       return;
     }
+    if (err.code === "PREDICTION_SEND_FAILED") {
+      abortPredictionRun(err, run);
+    }
     throw err; // real error
   }
   DEBUG && console.log("All chunks processed for", file);
+}
+
+function abortPredictionRun(error, run) {
+  if (!run || STATE.currentRun !== run || run.cancelled) return;
+
+  run.cancelled = true;
+  console.error("Error in sendToModel", error.cause || error);
+  generateAlert({
+    type: "error",
+    message: "predictionFailed",
+    variables: {
+      error: String(error.cause?.message ?? error.cause ?? error.message ?? error),
+    },
+  });
+  run.abortController.abort();
+  STATE.workerQueue?.cancelAll("Prediction aborted");
+  QUEUE.moveAll(["pending", "inProgress"], "complete");
+  UI.postMessage({ event: "analysis-complete", quiet: true });
 }
 
 
@@ -3037,8 +3232,12 @@ function isDuringDaylight(datetime, lat, lon) {
   return datetime >= dawn && datetime <= dusk;
 }
 
-function createPredictSender(workerQueue) {
+function createPredictSender(workerQueue, run) {
   return function sendToModel(channelDataArray, chunkStarts, file, endTime, batchIndex) {
+
+    if (!run || STATE.currentRun !== run || run.cancelled) {
+      return Promise.reject(new Error("Prediction run is no longer active"));
+    }
 
     const payload = {
       message: "predict",
@@ -3292,7 +3491,7 @@ async function saveAudio(file, start, end, filename, metadata, folder) {
 /**
  * Ensure the requested number of prediction workers exist for a model.
  *
- * Perch and BirdNET3 CPU thread settings are converted to worker counts unless
+ * Perch and BirdNET3/BirdNET+ CPU thread settings are converted to worker counts unless
  * adjustment is disabled. Existing workers are retained; only missing workers
  * are created and sent their load configuration.
  *
@@ -3308,16 +3507,19 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
     if (model === 'perch v2'){
       // Perch v2 has 4 intraOp threads
       threads = Math.max(1, Math.floor(threads / 4));
-    } else if (model === 'birdnet3') {
+    } else if (['birdnet+'].includes(model)) {
       // BirdNET 3 has 2 intraOp threads
       threads = Math.max(1, Math.floor(threads / 2));
     }
   }
   NUM_WORKERS = threads;
   for (let i = currentThreads; i < threads; i++) {
-    const modelFile = 
-      ['birdnet3','chirpity','nighthawk','nocmig','perch v2'].includes(model)
+    let modelFile = 
+      ['chirpity','nighthawk','nocmig','perch v2'].includes(model)
       ? model : 'birdnet';
+    if (['birdnet+'].includes(model)) {
+      modelFile = 'birdnet_plus';
+    }
     const worker = new Worker(`./js/models/${modelFile}.js`, { type: "module" });
     // Web worker message event handler
     worker.onmessage = async (msg) => {
@@ -3330,6 +3532,13 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
         `Worker ${i} is suffering, shutting it down.`,
         e.message
       );
+      settleModelRuntime(new Error(`Prediction worker ${i} failed: ${e.message}`));
+      if (modelAssetsReject) {
+        const reject = modelAssetsReject;
+        modelAssetsResolve = null;
+        modelAssetsReject = null;
+        reject(new Error(`BirdNET+ worker ${i} failed before its model assets were ready: ${e.message}`));
+      }
       predictWorkers.splice(i, 1);
       worker.terminate();
     };
@@ -3339,14 +3548,17 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
     worker.name = model;
     predictWorkers.push(worker);
     DEBUG && console.log("loading a worker");
-    // Force birdnet3 to cpu if not supported on GPU
-    const backend = model === "birdnet3" && STATE.noOnnxGPU ? 'cpu' : STATE.detect.backend;
+    // Force birdnet3 / birdnet+ to cpu if not supported on GPU
+    const usesCoreML = IS_APPLE_SILICON && model === "birdnet+";
+    const backend = !usesCoreML && ['birdnet+'].includes(STATE.model) && STATE.noOnnxGPU
+          ? 'cpu' : STATE.detect.backend;
     worker.postMessage({
       message: "load",
       UUID: STATE.UUID,
       version: STATE.VERSION,
       model,
       modelPath: STATE.modelPath,
+      modelCachePath: model === "birdnet+" ? p.join(appPath, "models") : undefined,
       batchSize,
       threads,
       backend,
@@ -3769,7 +3981,7 @@ async function completeQueryBatch(file) {
 /**
  * Update in-memory detection merging state from a batch of model predictions and return any completed detections.
  *
- * When `merge` is true, the function updates STATE.detectionState[file] by extending or creating per-species open detections using the provided timestamps, species ids, and confidences; it closes and returns detections whose end time is passed by incoming timestamps (honoring `dropSingles` to omit single-frame detections). When `merge` is false, the function performs a fast pass that emits detections per timestamp without modifying STATE.detectionState (threshold is clamped to at most 150 in this path). In both modes confidences from `confidenceBatch` are scaled by 1000. If `isCustomList` is true, low-confidence entries are skipped rather than terminating the candidate list for that timestamp.
+ * When `merge` is true, the function updates STATE.detectionState[file] by extending or creating per-species open detections using the provided timestamps, species ids, and confidences; it closes and returns detections whose end time is passed by incoming timestamps (honoring `dropSingles` to omit single-frame detections). When `merge` is false, the function performs a fast pass that emits detections per timestamp without modifying STATE.detectionState (threshold is clamped to at most 150 in this path). In both modes confidences from `confidenceBatch` are scaled by 1000. Custom-list detections outside selection mode defer confidence filtering to the species-specific custom-list rules.
  *
  * @param {Object} params
  * @param {string} params.file - File key used to scope detection state.
@@ -3779,7 +3991,9 @@ async function completeQueryBatch(file) {
  * @param {number} params.threshold - Confidence threshold (same units as returned confidences after scaling to 0–1000); used to filter low-confidence predictions.
  * @param {number} params.predictionLength - Duration to assign to a single prediction frame; used to set detection `end = start + predictionLength`.
  * @param {boolean} params.dropSingles - If true, completed detections with count === 1 are omitted from returned results.
- * @param {boolean} params.isCustomList - If true, low-confidence entries are skipped rather than breaking out of per-frame candidate lists.
+ * @param {boolean} params.isCustomList - If true, apply custom-list filtering outside selection mode.
+ * @param {boolean|Object} params.selection - Truthy in selection mode, where the fixed confidence threshold is preserved.
+ * @param {(species:number, start:number, confidence:number) => boolean} [params.isDetectionAllowed] - Applies custom-list rules to each frame before emitting or merging it.
  * @param {boolean} [params.merge=true] - If true, enable merge-mode which maintains and updates per-species open detections; if false, use the fast non-merging path.
  * @returns {Array<{species:number,start:number,end:number,confidence:number}>} An array of completed detection objects (species id, absolute start, end, and max confidence scaled to 0–1000). In merge mode this contains detections closed by the processed timestamps; in non-merge mode it contains detections emitted directly from the batch.
  */
@@ -3792,9 +4006,12 @@ function updateDetectionState({
   predictionLength,
   dropSingles,
   isCustomList,
+  selection,
+  isDetectionAllowed,
   merge = true,
 }) {
   const completed = [];
+  if (isCustomList && !selection) threshold = 0;
 
   /*
   ----------------------------------
@@ -3812,6 +4029,14 @@ function updateDetectionState({
         const species = ids[j];
         const conf = confs[j] * 1000;
 
+        if (
+          isCustomList &&
+          !selection &&
+          isDetectionAllowed &&
+          !isDetectionAllowed(species, t, conf)
+        ) {
+          continue;
+        }
         if (conf < threshold) {
           if (isCustomList) continue;
           else break;
@@ -3877,6 +4102,14 @@ function updateDetectionState({
       const species = ids[j];
       const conf = confs[j] * 1000;
 
+      if (
+        isCustomList &&
+        !selection &&
+        isDetectionAllowed &&
+        !isDetectionAllowed(species, t, conf)
+      ) {
+        continue;
+      }
       if (conf < threshold) {
         if (isCustomList) continue;
         else break;
@@ -3920,6 +4153,8 @@ function enqueueDetectionUpdate(file, batchIndex, task) {
  * @param {string} file - The file path (key) whose detection queue will be processed.
  */
 async function processDetectionQueue(file) {
+  const run = STATE.currentRun;
+  const isCurrentRun = () => STATE.currentRun === run;
   if (STATE.detectionRunning[file]) return;
   STATE.detectionRunning[file] = true;
   try {
@@ -3937,28 +4172,38 @@ async function processDetectionQueue(file) {
       queue.delete(nextIndex);
       const result = task(); // synchronous
       if (result.length){
-          selection || await generateInsertQuery(result, file, modelID, isCustomList);
+          if (!selection) {
+            await generateInsertQuery(result, file, modelID, isCustomList);
+            if (!isCurrentRun()) return;
+          }
           await sendResultsToUI(
           result,
           file,
           modelID,
           lat,
           lon,
-          isCustomList
+          isCustomList,
+          run
         );
-        if (!selection && STATE.increment() === 0) await getSummary({interim: true}).catch(console.warn);
+        if (!isCurrentRun()) return;
+        if (!selection && STATE.increment() === 0) {
+          await getSummary({interim: true, run}).catch(console.warn);
+          if (!isCurrentRun()) return;
+        }
       }
+      if (!isCurrentRun()) return;
       STATE.lastProcessedBatch[file] = nextIndex;
       STATE.nextExpectedIndex[file]++;
       if (
         STATE.lastProcessedBatch[file] === batchesToSend[file] - 1 &&
         STATE.detectionQueues[file].size === 0
       ) {
-        await onDetectionComplete(file);
+        await onDetectionComplete(file, run);
+        if (!isCurrentRun()) return;
       } 
     }
   } finally {
-    STATE.detectionRunning[file] = false;
+    if (isCurrentRun()) STATE.detectionRunning[file] = false;
   }
 }
 
@@ -4051,6 +4296,11 @@ const parsePredictions = async (response) => {
       predictionLength,
       dropSingles: dropSingle,
       isCustomList,
+      selection,
+      isDetectionAllowed: isCustomList && !selection
+        ? (species, start, score) =>
+          isCustomListFrameAllowed(species, start, score, metadata.fileStart, modelID)
+        : undefined,
       merge: mergeOverlap,
     });
   });
@@ -4110,8 +4360,10 @@ const parsePredictions = async (response) => {
  * a selection.
  *
  * @param {string} file - Path of the audio file whose detection processing is completing.
+ * @param {Object} run - The detection run that owns this completion.
  */
-async function onDetectionComplete(file) {
+async function onDetectionComplete(file, run) {
+  const isCurrentRun = () => STATE.currentRun === run;
   const { modelID, detect, selection, list } = STATE;
   const {overlap, dropSingles, confidence} = detect;
   const dropSingle = !selection && !!overlap && dropSingles;
@@ -4123,12 +4375,15 @@ async function onDetectionComplete(file) {
   const remaining = flushDetectionState(file, dropSingle);
 
   if (remaining.length) {
-    selection || await generateInsertQuery(
-      remaining,
-      file,
-      modelID,
-      isCustomList
-    ).catch(console.warn);
+    if (!selection) {
+      await generateInsertQuery(
+        remaining,
+        file,
+        modelID,
+        isCustomList
+      ).catch(console.warn);
+      if (!isCurrentRun()) return;
+    }
 
     await sendResultsToUI(
       remaining,
@@ -4136,10 +4391,16 @@ async function onDetectionComplete(file) {
       modelID,
       lat,
       lon,
-      isCustomList
+      isCustomList,
+      run
     );
-    if (!selection && STATE.increment() === 0) await getSummary({interim: true}).catch(console.warn);
+    if (!isCurrentRun()) return;
+    if (!selection && STATE.increment() === 0) {
+      await getSummary({interim: true, run}).catch(console.warn);
+      if (!isCurrentRun()) return;
+    }
   }
+  if (!isCurrentRun()) return;
   updateQueue(file);
 
   if (QUEUE.allComplete()) {
@@ -4218,18 +4479,20 @@ function filterDetectionsByRank(detections, topRankin) {
  * @param {number} lat - Latitude used to compute daylight for each detection timestamp.
  * @param {number} lon - Longitude used to compute daylight for each detection timestamp.
  * @param {boolean} isCustomList - If true, apply additional per-result acceptance via allowedByList (skipped for selection mode).
+ * @param {Object} run - The detection run that owns these results.
  */
-async function sendResultsToUI(detections, file, modelID, lat, lon, isCustomList) {
+async function sendResultsToUI(detections, file, modelID, lat, lon, isCustomList, run) {
   const { selection, detect, modelLabels, model } = STATE;
   const { confidence: threshold, topRankin } = detect;
   const included = await getIncludedIDs(file).catch(console.warn);
+  if (STATE.currentRun !== run) return;
   const metadata = METADATA[file];
 
   const filteredDetections = [];
 
   for (const det of detections) {
     const { species, start, end, confidence } = det;
-    if (confidence < (selection ? 50 : threshold)) continue;
+    if (!isCustomList && confidence < (selection ? 50 : threshold)) continue;
     const [sname, cname] = modelLabels[species].split(getSplitChar());
     if (included.length && !included.includes(species + 1)) continue;
     const timestamp = metadata.fileStart + start * 1000;
@@ -4333,32 +4596,100 @@ async function parseMessage(e) {
 
   switch (response.message) {
 
+    case "model-download-progress": {
+      if (modelDownloadWorker === null) {
+        modelDownloadWorker = response.worker;
+        UI.postMessage({ event: "model-download-state", active: true });
+      }
+      sendProgress(
+        "Downloading ${model} on first use",
+        response.percent,
+        "model-download-progress-text",
+        { model: response.model }
+      );
+      break;
+    }
+    case "model-assets-ready": {
+      if (modelDownloadWorker === response.worker) {
+        modelDownloadWorker = null;
+        UI.postMessage({ event: "model-download-state", active: false });
+      }
+      if (modelAssetsResolve) {
+        const resolve = modelAssetsResolve;
+        modelAssetsResolve = null;
+        modelAssetsReject = null;
+        resolve(response.modelAssetsPath);
+      }
+      break;
+    }
+    case "model-download-cancelled": {
+      if (modelDownloadWorker === response.worker) {
+        modelDownloadWorker = null;
+        UI.postMessage({ event: "model-download-state", active: false });
+        sendProgress("", 100);
+        if (modelAssetsReject) {
+          const reject = modelAssetsReject;
+          modelAssetsResolve = null;
+          modelAssetsReject = null;
+          const error = new Error("Model download cancelled");
+          error.name = "AbortError";
+          reject(error);
+        }
+      }
+      break;
+    }
     case "model-ready": {
       if (!SEEN_MODEL_READY) {
-        SEEN_MODEL_READY = true;
-        sampleRate = response.sampleRate;
-        const backend = response.backend;
+        READY_MODEL_WORKERS.add(response.worker);
+        if (READY_MODEL_WORKERS.size >= predictWorkers.length) {
+          SEEN_MODEL_READY = true;
+          sampleRate = response.sampleRate;
+          const backend = response.backend;
+          DEBUG && console.log(backend);
+          settleModelRuntime();
 
-        DEBUG && console.log(backend);
-
-        UI.postMessage({
-          event: "model-ready",
-          message: "Give It To Me Baby. Uh-Huh Uh-Huh",
-        });
+          UI.postMessage({
+            event: "model-ready",
+            message: "Give It To Me Baby. Uh-Huh Uh-Huh",
+          });
+        }
       }
       break;
     }
     case "onnxruntime-load-failure": {
+      modelDownloadWorker = null;
+      UI.postMessage({ event: "model-download-state", active: false });
+      sendProgress("", 100);
       const {cause, model} = response;
+      const error = new Error(`${model} failed to load: ${cause || "unknown error"}`);
+      settleModelRuntime(error);
+      if (modelAssetsReject) {
+        const reject = modelAssetsReject;
+        modelAssetsResolve = null;
+        modelAssetsReject = null;
+        reject(error);
+      }
       generateAlert({message: 'noDLL', type: 'error', variables: {cause: cause || '', model}});
       console.warn(`${model} load failure: `, cause);
       UI.postMessage({event: "model-ready", message: "Model failed to load"});
       break;
     }
     case "model-error": {
+      modelDownloadWorker = null;
+      UI.postMessage({ event: "model-download-state", active: false });
+      sendProgress("", 100);
       if (!SEEN_MODEL_READY) {
         SEEN_MODEL_READY = true;
-        const error = response.error || new Error("Unknown error");
+        const errorInfo = response.error || {};
+        const error = new Error(errorInfo.message || "Unknown error");
+        if (errorInfo.code) error.code = errorInfo.code;
+        settleModelRuntime(error);
+        if (modelAssetsReject) {
+          const reject = modelAssetsReject;
+          modelAssetsResolve = null;
+          modelAssetsReject = null;
+          reject(error);
+        }
 
         if (error.message === "Failed to fetch") {
           error.message = "Model files missing or inaccessible";
@@ -4366,7 +4697,9 @@ async function parseMessage(e) {
 
         generateAlert({
           type: "error",
-          message: error.message
+          message: error.code === "INSUFFICIENT_MODEL_DISK_SPACE"
+            ? "modelDownloadInsufficientSpace"
+            : error.message
         });
 
         UI.postMessage({
@@ -4439,11 +4772,15 @@ async function processNextFile({
   start = undefined,
   end = undefined
 } = {}) {
+  const run = STATE.currentRun;
+  const isCurrentRun = () => Boolean(run && STATE.currentRun === run && !run.cancelled);
+  if (!isCurrentRun()) return;
   const files = QUEUE.getAllPaths('pending');
   if (files.length === 0) {
     if (QUEUE.getSize('inProgress') === 0) {
       if (!STATE.selection) {
-        await getSummary().catch(console.warn);
+        await getSummary({run}).catch(console.warn);
+        if (!isCurrentRun()) return;
         // Clear the prepared statements & params
         resetStmts();
       }
@@ -4456,6 +4793,7 @@ async function processNextFile({
   QUEUE.setStatus(file, 'inProgress')
   predictionsReceived[file] = 0;
   const found = await getWorkingFile(file).catch((error) => {
+    if (!isCurrentRun()) return;
     if (error instanceof Event)
       error = `Event passed ${error.type}, attached to ${error.currentTarget}`;
     const message = error.message || error;
@@ -4468,6 +4806,7 @@ async function processNextFile({
       });
     }
   });
+  if (!isCurrentRun()) return;
   if (found) {
     STATE.lastProcessedBatch[file] = -1;
     let boundaries = [];
@@ -4475,6 +4814,7 @@ async function processNextFile({
       try {
         boundaries = await setStartEnd(file);
       } catch (error) {
+        if (!isCurrentRun()) return;
         console.warn("Error in setStartEnd", error);
         updateQueue(file);
         return;
@@ -4484,6 +4824,7 @@ async function processNextFile({
       batchesToSend[file] = getBatchesToSend(end - start - EPSILON);
     }
     for (let i = 0; i < boundaries.length; i++) {
+      if (!isCurrentRun()) return;
       const { start, end } = boundaries[i];
       if (start === null || start === end) {
         // Nothing to do for this file
@@ -4513,8 +4854,9 @@ async function processNextFile({
           value: end - start,
         });
         try {
-          await getPredictBuffers({ file, start, end });
+          await getPredictBuffers({ file, start, end, run });
         } catch (error) {
+          if (!isCurrentRun()) return;
           console.warn(error);
           updateQueue(file);
           return; // stop processing this file after queue advancement
@@ -4736,14 +5078,17 @@ const getSummary = async ({
   active,
   interim = false,
   action,
-  cache = true
+  cache = true,
+  run
 } = {}) => {
+  if (run && STATE.currentRun !== run) return;
   if (interim && STATE.summaryRunning) return;
   try{
     STATE.summaryRunning = true;
     const t0 = Date.now();
     const offset = species ? STATE.filteredOffset[species] : STATE.globalOffset;
     const rows = await getSummaryRows(interim || cache);
+    if (run && STATE.currentRun !== run) return;
     DEBUG && console.log(`getting summary took ${Date.now() - t0} ms`)
     const allowedRows =
       STATE.list === 'custom'
@@ -4795,7 +5140,7 @@ const getSummary = async ({
       });
     }
   } finally{
-    STATE.summaryRunning = false;
+    if (!run || STATE.currentRun === run) STATE.summaryRunning = false;
   }
 };
 
@@ -4897,7 +5242,7 @@ const getResults = async ({
   if (["text", "eBird", "Raven"].includes(format)) {
     await exportData(result, path, format);
   } else if (format === "Audacity") {
-    exportAudacity(result, path);
+    await exportAudacity(result, path);
   } else {
     let count = 0;
     const savingFiles = {
@@ -5031,7 +5376,26 @@ const getResults = async ({
  * @param {Array<Object>} result - Detection results to export, each containing file, position, end, cname, and score.
  * @param {string} directory - Directory where the label track files will be saved.
  */
-function exportAudacity(result, directory) {
+function reportSaveError(filePath, error) {
+  const code = error?.code;
+  const readableError =
+    code === "ENOSPC" || code === "EDQUOT"
+      ? "saveBlockedDiskFull"
+      : ["EBUSY", "EACCES", "EPERM"].includes(code)
+        ? "saveBlockedInUse"
+        : "saveBlockedUnknown";
+  generateAlert({
+    type: "warning",
+    message: "saveBlocked",
+    variables: {
+      filePath,
+      readableError,
+      errorMessage: error?.message || String(error),
+    },
+  });
+}
+
+async function exportAudacity(result, directory) {
   const { writeToPath } = require("@fast-csv/format");
   const groupedResult = result.reduce((acc, item) => {
     // Check if the file already exists as a key in acc
@@ -5048,25 +5412,32 @@ function exportAudacity(result, directory) {
     acc[item.file].push(filteredItem);
     return acc;
   }, {});
-  Object.keys(groupedResult).forEach((file) => {
+  let savedCount = 0;
+  for (const [file, rows] of Object.entries(groupedResult)) {
     const suffix = p.extname(file);
     const filename = p.basename(file, suffix) + ".txt";
     const filePath = p.join(directory, filename);
-    writeToPath(filePath, groupedResult[file], {
-      headers: false,
-      delimiter: "\t",
-    })
-      .on("error", (_err) =>
-        generateAlert({
-          type: "warning",
-          message: "saveBlocked",
-          variables: { filePath },
+    try {
+      await new Promise((resolve, reject) => {
+        writeToPath(filePath, rows, {
+          headers: false,
+          delimiter: "\t",
         })
-      )
-      .on("finish", () => {
-        generateAlert({ message: "goodSave", variables: { filePath } });
+          .once("error", reject)
+          .once("finish", resolve);
       });
-  });
+      savedCount++;
+    } catch (error) {
+      reportSaveError(filePath, error);
+      if (error?.code === "ENOSPC" || error?.code === "EDQUOT") break;
+    }
+  }
+  if (savedCount) {
+    generateAlert({
+      message: "goodAudioExport",
+      variables: { number: savedCount, path: directory },
+    });
+  }
 }
 
 
@@ -5229,13 +5600,7 @@ async function exportData(result, filename, format, headers) {
     writeBOM: format !== "Raven", // Raven doesn't like BOM
     delimiter: format === "Raven" ? "\t" : ",",
   })
-    .on("error", (_err) =>
-      generateAlert({
-        type: "warning",
-        message: "saveBlocked",
-        variables: { filePath },
-      })
-    )
+    .on("error", (error) => reportSaveError(filePath, error))
     .on("finish", () => {
       generateAlert({ message: "goodSave", variables: { filePath } });
     });
@@ -5367,6 +5732,20 @@ function allowedByList(result){
       : STATE.detect.confidence);
 
   return score >= minConfidence;
+}
+
+function isCustomListFrameAllowed(species, start, score, fileStart, modelID) {
+  const label = STATE.modelLabels[species];
+  if (typeof label !== "string") {
+    throw new Error(`Missing model label for species ${species}`);
+  }
+  const [, cname] = label.split(getSplitChar());
+  return allowedByList({
+    timestamp: fileStart + start * 1000,
+    cname,
+    score,
+    modelID,
+  });
 }
 
 const sendResult = (index, result, fromDBQuery) => {
@@ -5859,10 +6238,8 @@ async function onDeleteSpecies({species, active}) {
     const filePaths = STATE.openFiles;
     if (!filePaths.length) return;
     const rows = await db.allAsync(
-      `SELECT id FROM files WHERE NAME IN (${prepParams(
-        filePaths
-      )})`,
-      ...filePaths
+      `SELECT id FROM files WHERE NAME IN (SELECT value FROM json_each(?))`,
+      JSON.stringify(filePaths)
     );
     if (!rows.length) return;
     const ids = rows.map((row) => row.id).join(",");
@@ -6611,8 +6988,8 @@ async function convertAndOrganiseFiles(threadLimit = 4) {
       generateAlert({ message: "libraryUpToDate" });
       return;
     }
-    query += `${keyword} f.name IN (${prepParams(files)})`;
-    params.push(...files);
+    query += `${keyword} f.name IN (SELECT value FROM json_each(?))`;
+    params.push(JSON.stringify(files));
   }
   t0 = Date.now();
   const rows = await db.allAsync(query, ...params);
@@ -6860,12 +7237,13 @@ async function convertFile(
  * @param {*} text 
  * @param {*} progress 
  */
-function sendProgress(text, progress){
-      UI.postMessage({
-      event: "footer-progress",
-      progress: { percent: progress },
-      text,
-    });
+function sendProgress(text, progress, translationKey, variables){
+  UI.postMessage({
+    event: "footer-progress",
+    progress: { percent: progress },
+    text,
+    ...(translationKey ? { translationKey, variables } : {}),
+  });
 }
 
 async function onDeleteModel(model){

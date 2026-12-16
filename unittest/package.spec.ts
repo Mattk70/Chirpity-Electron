@@ -313,6 +313,16 @@ test.describe('package.json - Electron Builder Configuration', () => {
 
     const excludesTests = excludedPatterns.some((p: string) => p.includes('test'));
     expect(excludesTests, 'Should exclude test files').toBe(true);
+
+    expect(
+      excludedPatterns,
+      'Should not bundle the BirdNET+ labels included in the downloaded model archive'
+    ).toContain('!BirdNET3/BirdNET+_V3.0_Global_12K_Labels.csv');
+  });
+
+  test('unpacks the Core ML runner and applies architecture-specific packaging', () => {
+    expect(packageData.build.asarUnpack).toContain('js/models/coreml-runner');
+    expect(packageData.build.afterPack).toBe('./build/afterPack.js');
   });
 });
 

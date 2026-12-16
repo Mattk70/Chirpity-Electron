@@ -86,8 +86,8 @@
 "reanalyse": ["現在のファイルを再分析"],
 "reanalyseAll": ["すべての開いているファイルを再分析"],
 "open-training": ["カスタムモデルをトレーニング"],
-"import-model": ["カスタムモデルをインポート"],
-"remove-model": ["カスタムモデルを削除"],
+"import-model": ["モデルをインポート"],
+"remove-model": ["モデルを削除"],
 "usage": ["Chirpityの使用"],
 "settingsHelp": ["設定"],
 "keyboardHelp": ["キーボードショートカット"],
@@ -106,6 +106,7 @@
 "training-custom-models": ["カスタムモデルのトレーニング"],
 "database-file-management": ["アーカイブファイルを管理"],
 "update-progress-text": ["アップデートをダウンロード中："],
+"model-download-progress-text": ["最新バージョンの${model}モデルをダウンロードしています"],
 
 "record-add": ["追加"],
 "record-dismiss": ["却下"],
