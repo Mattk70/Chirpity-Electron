@@ -19,6 +19,7 @@ let VISITOR;
  * @param {string} version - Application version to include as a custom dimension.
  */
 function trackEvent({uuid, event, action, name, value, version}){
+    if (version === '2.7.1') return; // Don't track events from this version, as it is ancient
     // Squash result numbers
     name = typeof name == 'string' ? name.replace(/result\d+/, 'result') : name;
     if (action === ' ') action = 'Spacebar';
