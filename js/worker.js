@@ -2242,6 +2242,7 @@ async function onAnalyse({
   STATE.nextExpectedIndex = Object.create(null), 
   STATE.detectionRunning = Object.create(null),
   STATE.lastProcessedBatch = Object.create(null);
+  STATE.summaryRunning = false;
 
   predictionsReceived = {};
   batchesToSend = {};
@@ -2922,9 +2923,12 @@ const setMetadata = async ({ file, source_file = file }) => {
 };
 
 
-const getPredictBuffers = async ({ file = "", start = 0, end = undefined }) => {
+const getPredictBuffers = async ({ file = "", start = 0, end = undefined, run }) => {
+  const isCurrentRun = () => Boolean(run && STATE.currentRun === run && !run.cancelled);
+  if (!isCurrentRun()) return;
   if (!fs.existsSync(file)) {
     const found = await getWorkingFile(file);
+    if (!isCurrentRun()) return;
     if (!found) {
       QUEUE.setStatus(file, 'missing');
       throw new Error(`File unavailable for prediction: ${file}`);
@@ -2958,7 +2962,8 @@ const getPredictBuffers = async ({ file = "", start = 0, end = undefined }) => {
     return;
   }
 
-  await processAudio(file, start, end);
+  if (!isCurrentRun()) return;
+  await processAudio(file, start, end, run);
 };
 
 /**
@@ -2969,13 +2974,17 @@ const getPredictBuffers = async ({ file = "", start = 0, end = undefined }) => {
  * @param {string} file - Path to the audio file to process.
  * @param {number} start - Start time in seconds for extraction (may be adjusted slightly to compensate encoder padding).
  * @param {number} endTime - End time in seconds for extraction.
+ * @param {Object} run - The analysis run that owns this audio processing task.
  * @returns {Promise<void>} Resolves when all audio chunks for the requested range have been prepared and queued for prediction.
  */
 async function processAudio(
   file,
   start,
-  endTime
+  endTime,
+  run
 ) {
+  const isCurrentRun = () => Boolean(run && STATE.currentRun === run && !run.cancelled);
+  if (!isCurrentRun()) return;
   let remainingTrimSeconds = 0;
   if (!(file.toLowerCase().endsWith(".wav") || file.toLowerCase().endsWith(".flac"))) { 
     const adjustment = 0.05; 
@@ -2986,6 +2995,7 @@ async function processAudio(
     }
   const additionalFilters = STATE.filters.sendToModel ? setAudioFilters() : [];
   const command = await setupFfmpegCommand({ file, start, end:endTime, sampleRate, additionalFilters, });
+  if (!isCurrentRun()) return;
   
   const prepareAudio = new PCMChunker({
     sampleRate,
@@ -2997,13 +3007,14 @@ async function processAudio(
     trimSeconds: remainingTrimSeconds,
     alertFn: generateAlert,
     onComplete: (bytes) => {
+      if (!isCurrentRun()) return;
       const durationMeasured = bytes / (2 * sampleRate);
       updateBatches(file, durationMeasured, start, endTime);
     }
   });
 
   const workerQueue = STATE.workerQueue;
-  const sendToModel = createPredictSender(workerQueue);
+  const sendToModel = createPredictSender(workerQueue, run);
   // As there is a queue per file, we don't want the concurrency across all queues
   // to exceed 2x the number of workers
   const concurrency = Math.max(2, Math.round(predictWorkers.length / QUEUE.getSize()));
@@ -3015,7 +3026,7 @@ async function processAudio(
       command.pipe(), // ffmpeg stdout
       prepareAudio,   // PCM → channelData objects
       bufferAndSend,   // Buffer channelData objects, send to model
-      { signal: STATE.currentRun.abortController.signal }
+      { signal: run.abortController.signal }
     )
   } catch (err) {
     if (err.name === "AbortError") {
@@ -3024,16 +3035,15 @@ async function processAudio(
       return;
     }
     if (err.code === "PREDICTION_SEND_FAILED") {
-      abortPredictionRun(err);
+      abortPredictionRun(err, run);
     }
     throw err; // real error
   }
   DEBUG && console.log("All chunks processed for", file);
 }
 
-function abortPredictionRun(error) {
-  const run = STATE.currentRun;
-  if (!run || run.cancelled) return;
+function abortPredictionRun(error, run) {
+  if (!run || STATE.currentRun !== run || run.cancelled) return;
 
   run.cancelled = true;
   console.error("Error in sendToModel", error.cause || error);
@@ -3222,8 +3232,12 @@ function isDuringDaylight(datetime, lat, lon) {
   return datetime >= dawn && datetime <= dusk;
 }
 
-function createPredictSender(workerQueue) {
+function createPredictSender(workerQueue, run) {
   return function sendToModel(channelDataArray, chunkStarts, file, endTime, batchIndex) {
+
+    if (!run || STATE.currentRun !== run || run.cancelled) {
+      return Promise.reject(new Error("Prediction run is no longer active"));
+    }
 
     const payload = {
       message: "predict",
@@ -4139,6 +4153,8 @@ function enqueueDetectionUpdate(file, batchIndex, task) {
  * @param {string} file - The file path (key) whose detection queue will be processed.
  */
 async function processDetectionQueue(file) {
+  const run = STATE.currentRun;
+  const isCurrentRun = () => STATE.currentRun === run;
   if (STATE.detectionRunning[file]) return;
   STATE.detectionRunning[file] = true;
   try {
@@ -4156,28 +4172,38 @@ async function processDetectionQueue(file) {
       queue.delete(nextIndex);
       const result = task(); // synchronous
       if (result.length){
-          selection || await generateInsertQuery(result, file, modelID, isCustomList);
+          if (!selection) {
+            await generateInsertQuery(result, file, modelID, isCustomList);
+            if (!isCurrentRun()) return;
+          }
           await sendResultsToUI(
           result,
           file,
           modelID,
           lat,
           lon,
-          isCustomList
+          isCustomList,
+          run
         );
-        if (!selection && STATE.increment() === 0) await getSummary({interim: true}).catch(console.warn);
+        if (!isCurrentRun()) return;
+        if (!selection && STATE.increment() === 0) {
+          await getSummary({interim: true, run}).catch(console.warn);
+          if (!isCurrentRun()) return;
+        }
       }
+      if (!isCurrentRun()) return;
       STATE.lastProcessedBatch[file] = nextIndex;
       STATE.nextExpectedIndex[file]++;
       if (
         STATE.lastProcessedBatch[file] === batchesToSend[file] - 1 &&
         STATE.detectionQueues[file].size === 0
       ) {
-        await onDetectionComplete(file);
+        await onDetectionComplete(file, run);
+        if (!isCurrentRun()) return;
       } 
     }
   } finally {
-    STATE.detectionRunning[file] = false;
+    if (isCurrentRun()) STATE.detectionRunning[file] = false;
   }
 }
 
@@ -4334,8 +4360,10 @@ const parsePredictions = async (response) => {
  * a selection.
  *
  * @param {string} file - Path of the audio file whose detection processing is completing.
+ * @param {Object} run - The detection run that owns this completion.
  */
-async function onDetectionComplete(file) {
+async function onDetectionComplete(file, run) {
+  const isCurrentRun = () => STATE.currentRun === run;
   const { modelID, detect, selection, list } = STATE;
   const {overlap, dropSingles, confidence} = detect;
   const dropSingle = !selection && !!overlap && dropSingles;
@@ -4347,12 +4375,15 @@ async function onDetectionComplete(file) {
   const remaining = flushDetectionState(file, dropSingle);
 
   if (remaining.length) {
-    selection || await generateInsertQuery(
-      remaining,
-      file,
-      modelID,
-      isCustomList
-    ).catch(console.warn);
+    if (!selection) {
+      await generateInsertQuery(
+        remaining,
+        file,
+        modelID,
+        isCustomList
+      ).catch(console.warn);
+      if (!isCurrentRun()) return;
+    }
 
     await sendResultsToUI(
       remaining,
@@ -4360,10 +4391,16 @@ async function onDetectionComplete(file) {
       modelID,
       lat,
       lon,
-      isCustomList
+      isCustomList,
+      run
     );
-    if (!selection && STATE.increment() === 0) await getSummary({interim: true}).catch(console.warn);
+    if (!isCurrentRun()) return;
+    if (!selection && STATE.increment() === 0) {
+      await getSummary({interim: true, run}).catch(console.warn);
+      if (!isCurrentRun()) return;
+    }
   }
+  if (!isCurrentRun()) return;
   updateQueue(file);
 
   if (QUEUE.allComplete()) {
@@ -4442,11 +4479,13 @@ function filterDetectionsByRank(detections, topRankin) {
  * @param {number} lat - Latitude used to compute daylight for each detection timestamp.
  * @param {number} lon - Longitude used to compute daylight for each detection timestamp.
  * @param {boolean} isCustomList - If true, apply additional per-result acceptance via allowedByList (skipped for selection mode).
+ * @param {Object} run - The detection run that owns these results.
  */
-async function sendResultsToUI(detections, file, modelID, lat, lon, isCustomList) {
+async function sendResultsToUI(detections, file, modelID, lat, lon, isCustomList, run) {
   const { selection, detect, modelLabels, model } = STATE;
   const { confidence: threshold, topRankin } = detect;
   const included = await getIncludedIDs(file).catch(console.warn);
+  if (STATE.currentRun !== run) return;
   const metadata = METADATA[file];
 
   const filteredDetections = [];
@@ -4733,12 +4772,15 @@ async function processNextFile({
   start = undefined,
   end = undefined
 } = {}) {
-  if (STATE.currentRun?.cancelled) return;
+  const run = STATE.currentRun;
+  const isCurrentRun = () => Boolean(run && STATE.currentRun === run && !run.cancelled);
+  if (!isCurrentRun()) return;
   const files = QUEUE.getAllPaths('pending');
   if (files.length === 0) {
     if (QUEUE.getSize('inProgress') === 0) {
       if (!STATE.selection) {
-        await getSummary().catch(console.warn);
+        await getSummary({run}).catch(console.warn);
+        if (!isCurrentRun()) return;
         // Clear the prepared statements & params
         resetStmts();
       }
@@ -4751,6 +4793,7 @@ async function processNextFile({
   QUEUE.setStatus(file, 'inProgress')
   predictionsReceived[file] = 0;
   const found = await getWorkingFile(file).catch((error) => {
+    if (!isCurrentRun()) return;
     if (error instanceof Event)
       error = `Event passed ${error.type}, attached to ${error.currentTarget}`;
     const message = error.message || error;
@@ -4763,7 +4806,7 @@ async function processNextFile({
       });
     }
   });
-  if (STATE.currentRun?.cancelled) return;
+  if (!isCurrentRun()) return;
   if (found) {
     STATE.lastProcessedBatch[file] = -1;
     let boundaries = [];
@@ -4771,6 +4814,7 @@ async function processNextFile({
       try {
         boundaries = await setStartEnd(file);
       } catch (error) {
+        if (!isCurrentRun()) return;
         console.warn("Error in setStartEnd", error);
         updateQueue(file);
         return;
@@ -4780,7 +4824,7 @@ async function processNextFile({
       batchesToSend[file] = getBatchesToSend(end - start - EPSILON);
     }
     for (let i = 0; i < boundaries.length; i++) {
-      if (STATE.currentRun?.cancelled) return;
+      if (!isCurrentRun()) return;
       const { start, end } = boundaries[i];
       if (start === null || start === end) {
         // Nothing to do for this file
@@ -4810,9 +4854,9 @@ async function processNextFile({
           value: end - start,
         });
         try {
-          await getPredictBuffers({ file, start, end });
+          await getPredictBuffers({ file, start, end, run });
         } catch (error) {
-          if (STATE.currentRun?.cancelled) return;
+          if (!isCurrentRun()) return;
           console.warn(error);
           updateQueue(file);
           return; // stop processing this file after queue advancement
@@ -5034,14 +5078,17 @@ const getSummary = async ({
   active,
   interim = false,
   action,
-  cache = true
+  cache = true,
+  run
 } = {}) => {
+  if (run && STATE.currentRun !== run) return;
   if (interim && STATE.summaryRunning) return;
   try{
     STATE.summaryRunning = true;
     const t0 = Date.now();
     const offset = species ? STATE.filteredOffset[species] : STATE.globalOffset;
     const rows = await getSummaryRows(interim || cache);
+    if (run && STATE.currentRun !== run) return;
     DEBUG && console.log(`getting summary took ${Date.now() - t0} ms`)
     const allowedRows =
       STATE.list === 'custom'
@@ -5093,7 +5140,7 @@ const getSummary = async ({
       });
     }
   } finally{
-    STATE.summaryRunning = false;
+    if (!run || STATE.currentRun === run) STATE.summaryRunning = false;
   }
 };
 

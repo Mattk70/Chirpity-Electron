@@ -7,8 +7,11 @@ const { pipeline } = require("node:stream/promises");
 let source = fs.readFileSync("js/utils/streams.js", "utf8");
 source = source.replace(/export\s*\{[\s\S]*?\};\s*$/, "");
 const sandbox = { require, module: { exports: {} }, console };
-vm.runInNewContext(`${source}\nmodule.exports = { PredictionWritable };`, sandbox);
-const { PredictionWritable } = sandbox.module.exports;
+vm.runInNewContext(
+  `${source}\nmodule.exports = { PredictionWritable, createMultiWorkerQueue };`,
+  sandbox
+);
+const { PredictionWritable, createMultiWorkerQueue } = sandbox.module.exports;
 const chunks = [0, 1, 2].map((chunkStart) => ({
   channelData: new Float32Array(2),
   chunkStart,
@@ -52,6 +55,27 @@ async function runTests() {
     { batchSize: 1, concurrency: 1 }
   );
   await pipeline(Readable.from(chunks), successfulStream);
+
+  const worker = {
+    messages: [],
+    postMessage(message) {
+      this.messages.push(message);
+    },
+  };
+  const firstQueue = createMultiWorkerQueue([worker], () => {});
+  const abandonedRequest = firstQueue.send({ file: "first-run" });
+  const firstId = worker.messages.at(-1).id;
+  firstQueue.cancelAll("retry");
+  await assert.rejects(abandonedRequest, /retry/);
+
+  const retryQueue = createMultiWorkerQueue([worker], () => {});
+  const retryRequest = retryQueue.send({ file: "retry-run" });
+  const retryId = worker.messages.at(-1).id;
+  assert.notEqual(retryId, firstId, "request IDs must be unique across queues");
+  worker.onmessage({ data: { message: "prediction", id: firstId, result: "stale" } });
+  worker.onmessage({ data: { message: "prediction", id: retryId, result: "retry" } });
+  assert.equal(await retryRequest, "retry");
+
   console.log("PredictionWritable send failure and success tests passed");
 }
 

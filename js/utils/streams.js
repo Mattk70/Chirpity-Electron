@@ -315,8 +315,9 @@ class PredictionWritable extends Writable {
  * @param {*} consumer A function to handle worker output
  * @returns
  */
+let nextRequestId = 1;
+
 function createMultiWorkerQueue(workers, consumer) {
-  let nextId = 1;
   let nextWorker = 0;
   let cancelled = false;
   const pending = new Map();
@@ -364,7 +365,7 @@ function createMultiWorkerQueue(workers, consumer) {
     if (cancelled) {
         return Promise.reject(new Error("Queue cancelled"));
     }
-    const id = nextId++;
+    const id = nextRequestId++;
     const workerIndex = nextWorker;
     nextWorker = (nextWorker + 1) % workers.length;
 
