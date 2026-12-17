@@ -2374,6 +2374,7 @@ const defaultConfig = {
   fontScale: 1,
   seenTour: false,
   lastUpdateCheck: 0,
+  installedAt: null,
   UUID: null,
   colormap: "roseus",
   specMaxHeight: 260,
