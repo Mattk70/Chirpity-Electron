@@ -3563,8 +3563,12 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
 }
 
 function getPredictWorkerCount(model, threads) {
-  if (model === 'perch v2') return Math.max(1, Math.floor(threads / 4));
-  if (model === 'birdnet+') return Math.max(1, Math.floor(threads / 2));
+  if (model === 'perch v2') {
+    return Math.max(1, Math.floor(threads / 4)); // Four intra-op threads per worker
+  }
+  if (model === 'birdnet+') {
+    return Math.max(1, Math.floor(threads / 2)); // Two intra-op threads per worker
+  }
   return threads;
 }
 
