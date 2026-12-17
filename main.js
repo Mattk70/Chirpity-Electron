@@ -14,13 +14,15 @@ const {
   screen,
   powerSaveBlocker,
 } = require("electron");
+const log = require("electron-log");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("force-high-performance-gpu");
 app.commandLine.appendSwitch("xdg-portal-required-version", "4");
 app.commandLine.appendSwitch("enable-unsafe-webgpu");
 
-const isX11 = process.platform === 'linux' && !!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY && !process.env.CI;
+const isX11 = process.platform === 'linux' && !!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 if (isX11) {
+  log.info("X11 detected, enabling WebGPU flags for Vulkan support");
   // WebGPU flags needed for X11, see https://github.com/gpuweb/gpuweb/wiki/Implementation-Status
   app.commandLine.appendSwitch("enable-features", "Vulkan,VulkanFromANGLE");
   app.commandLine.appendSwitch("ozone-platform", "x11");
@@ -78,7 +80,7 @@ function checkForMigration() {
 checkForMigration();
 
 const { autoUpdater } = require("electron-updater");
-const log = require("electron-log");
+
 const crypto = require("node:crypto");
 
 const settings = require("electron-settings");
