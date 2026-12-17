@@ -568,11 +568,12 @@ async function handleMessage(e) {
       const threads = args.threads;
       const onnxGPU = ['birdnet+', 'perch v2'].includes(STATE.model) && STATE.detect.backend === 'webgpu';
       if (onnxGPU) return; // ONNX GPU models only work with 1 thread
-      const delta = threads - predictWorkers.length;
+      const desiredWorkers = getPredictWorkerCount(STATE.model, threads);
+      const delta = desiredWorkers - predictWorkers.length;
       if (delta > 0) {
         spawnPredictWorkers(STATE.model, BATCH_SIZE, threads);
       } else {
-        for (let i = delta; i < 0; i++) {
+        while (predictWorkers.length > desiredWorkers) {
           const worker = predictWorkers.pop();
           worker.terminate();
         }
@@ -3502,16 +3503,7 @@ async function saveAudio(file, start, end, filename, metadata, folder) {
  */
 function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
   const currentThreads = predictWorkers.length;
-  if (adjustThreads) {
-  // Normallise threads across models
-    if (model === 'perch v2'){
-      // Perch v2 has 4 intraOp threads
-      threads = Math.max(1, Math.floor(threads / 4));
-    } else if (['birdnet+'].includes(model)) {
-      // BirdNET 3 has 2 intraOp threads
-      threads = Math.max(1, Math.floor(threads / 2));
-    }
-  }
+  if (adjustThreads) threads = getPredictWorkerCount(model, threads);
   NUM_WORKERS = threads;
   for (let i = currentThreads; i < threads; i++) {
     let modelFile = 
@@ -3568,6 +3560,12 @@ function spawnPredictWorkers(model, batchSize, threads, adjustThreads = true) {
     });
 
   }
+}
+
+function getPredictWorkerCount(model, threads) {
+  if (model === 'perch v2') return Math.max(1, Math.floor(threads / 4));
+  if (model === 'birdnet+') return Math.max(1, Math.floor(threads / 2));
+  return threads;
 }
 
 /**
