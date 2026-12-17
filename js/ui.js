@@ -2374,6 +2374,7 @@ const defaultConfig = {
   fontScale: 1,
   seenTour: false,
   lastUpdateCheck: 0,
+  installedAt: null,
   UUID: null,
   colormap: "roseus",
   specMaxHeight: 260,
@@ -2510,7 +2511,10 @@ window.onload = async () => {
     if (config.locale === "en_uk") config.locale = "en_GB";
   }
   const installDate = localStorage.getItem("installDate");
-  const {appId, installedAt} = await window.electron.getInstallInfo(installDate);
+  const {appId, installedAt} = await window.electron.getInstallInfo(installDate, {
+    appId: config.UUID,
+    installedAt: config.installedAt,
+  });
   if (!installDate || ! isNaN(Number(installDate))) {
     let effectiveDate = installedAt;
     if (installDate) {
@@ -2522,7 +2526,8 @@ window.onload = async () => {
     } 
     localStorage.setItem("installDate", effectiveDate)
   }
-  config.UUID ??= appId;
+  // Keytar is canonical when it contains a valid install UUID.
+  config.UUID = appId;
   config.installedAt = installedAt;
   if (isTestEnv) console.log(`UUID: ${config.UUID}, `)
   // Attach an error event listener to the window object

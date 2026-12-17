@@ -102,95 +102,107 @@ const ACCOUNT = 'uuid';
 let DEBUG = false;
 
 /**
- * Ensure and return persistent install information, creating and storing it in the system keychain if missing or invalid.
- * Attempts to read an existing record from the keychain; if none exists or it lacks a valid `installedAt`, a new record is generated and persisted. If a provided `date` is invalid, the current time is used. Keychain read/write failures are logged and the new record is returned (but may not be persisted).
- * @param {string|Date|number} [date] - Optional install timestamp (ISO string, Date object, or epoch milliseconds) to use when creating a new record.
- * @returns {{appId: string, installedAt: string}} An object containing `appId` (a UUID) and `installedAt` (an ISO 8601 timestamp).
+ * Use keytar as the canonical install identity source.
+ * Existing config data is migrated into keytar only if keytar has no usable UUID.
+ * A new UUID is generated only when neither source contains a valid UUID.
+ *
+ * @param {string|Date|number} [date] - Optional install timestamp fallback.
+ * @param {{appId?: string, installedAt?: string}} [existingInfo] - Existing config.json identity.
+ * @returns {Promise<{appId: string, installedAt: string}>}
  */
+async function getInstallInfo(date, existingInfo = {}) {
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const validUUID = value => typeof value === "string" && uuidPattern.test(value);
+  const validDate = value => {
+    if (!value) return null;
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  };
+  const configAppId = validUUID(existingInfo.appId) ? existingInfo.appId : null;
+  const configInstalledAt = validDate(existingInfo.installedAt);
 
-async function getInstallInfo(date) {
-  //if (!!process.env.CI) return { appId: crypto.randomUUID(), installedAt: Date.now().toISOString() }; // Don't use keychain in CI, just return dummy data
-  // First, try the current key (ACCOUNT = 'uuid')
+  async function persistInstallInfo(installInfo) {
+    await keytar.setPassword(SERVICE, ACCOUNT, JSON.stringify(installInfo));
+  }
+
+  // Keytar is canonical.
   try {
     const raw = await keytar.getPassword(SERVICE, ACCOUNT);
-
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.installedAt === "string") {
-          return parsed;
+        if (validUUID(parsed.appId)) {
+          const keytarInstalledAt = validDate(parsed.installedAt);
+          if (keytarInstalledAt) return parsed;
+
+          const installInfo = {
+            appId: parsed.appId,
+            installedAt: configInstalledAt || validDate(date) || new Date().toISOString(),
+          };
+          try {
+            await persistInstallInfo(installInfo);
+          } catch (error) {
+            console.warn("getInstallInfo: keychain write failed while completing installInfo:", error.message);
+          }
+          return installInfo;
         }
-        console.warn("getInstallInfo: keychain entry missing valid installedAt, will attempt migration or recreate", date);
-      } catch (e) {
-        console.warn("getInstallInfo: failed to parse current keychain entry, will attempt migration or recreate", e.message);
+        console.warn("getInstallInfo: keychain entry missing a valid UUID, will attempt migration or recreate");
+      } catch (error) {
+        console.warn("getInstallInfo: failed to parse current keychain entry, will attempt migration or recreate", error.message);
       }
     }
   } catch (error) {
     console.warn("getInstallInfo: keychain read failed for current key, will attempt migration or recreate:", error.message);
   }
 
-  // If no current entry, try legacy key 'install-info' and migrate it if present
+  // Migrate the legacy keytar record next.
   try {
     const legacyRaw = await keytar.getPassword(SERVICE, 'install-info');
     if (legacyRaw) {
       let migratedDateStr = null;
       let legacyAppId = null;
+
       try {
         const legacyParsed = JSON.parse(legacyRaw);
-        // Accept either { installedAt: '...' } or { installedAt: '...', appId: '...' }
-        if (legacyParsed && typeof legacyParsed.installedAt === 'string') {
-          migratedDateStr = legacyParsed.installedAt;
-          if (legacyParsed.appId) legacyAppId = legacyParsed.appId;
-        }
-      } catch (e) {
-        // Not JSON — maybe it's a raw date string
-        const maybeDate = new Date(legacyRaw);
-        if (!Number.isNaN(maybeDate.getTime())) {
-          migratedDateStr = maybeDate.toISOString();
-        }
+        migratedDateStr = validDate(legacyParsed.installedAt);
+        if (validUUID(legacyParsed.appId)) legacyAppId = legacyParsed.appId;
+      } catch {
+        migratedDateStr = validDate(legacyRaw);
       }
 
       if (migratedDateStr) {
         const installInfo = {
-          appId: legacyAppId || crypto.randomUUID(),
+          appId: legacyAppId || configAppId || crypto.randomUUID(),
           installedAt: migratedDateStr,
         };
         try {
-          await keytar.setPassword(SERVICE, ACCOUNT, JSON.stringify(installInfo));
-          try {
-            // Remove legacy key to avoid confusion; ignore failures
-            await keytar.deletePassword(SERVICE, 'install-info');
-          } catch (delErr) {
+          await persistInstallInfo(installInfo);
+          await keytar.deletePassword(SERVICE, 'install-info').catch(delErr => {
             console.warn('getInstallInfo: failed to delete legacy install-info key:', delErr.message);
-          }
+          });
           console.info('getInstallInfo: migrated legacy install-info to', ACCOUNT);
-        } catch (writeErr) {
-          console.warn('getInstallInfo: failed to write migrated installInfo to keychain:', writeErr.message);
+        } catch (error) {
+          console.warn('getInstallInfo: failed to write migrated installInfo to keychain:', error.message);
         }
         return installInfo;
-      } else {
-        console.warn('getInstallInfo: legacy install-info found but no usable date; will recreate.');
       }
+      console.warn('getInstallInfo: legacy install-info found but no usable date; will recreate.');
     }
-  } catch (legacyErr) {
-    console.warn('getInstallInfo: error reading legacy install-info key:', legacyErr.message);
+  } catch (error) {
+    console.warn('getInstallInfo: error reading legacy install-info key:', error.message);
   }
 
-  let effectiveDate = date ? new Date(date) : new Date();
-  if (Number.isNaN(effectiveDate.getTime())) {
-    console.warn("getInstallInfo: invalid date provided, falling back to now. Date:", effectiveDate);
-    effectiveDate = new Date();
-  }
+  // Only this point creates a UUID: keytar and config both lack a valid UUID.
   const installInfo = {
-    appId: crypto.randomUUID(),
-    installedAt: effectiveDate.toISOString(),
+    appId: configAppId || crypto.randomUUID(),
+    installedAt: configInstalledAt || validDate(date) || new Date().toISOString(),
   };
-  console.log('attempt to set new service password, using ', installInfo)
-  
+  console.log('attempt to set new service password, using ', installInfo);
+
   try {
-    await keytar.setPassword(SERVICE, ACCOUNT, JSON.stringify(installInfo));
+    await persistInstallInfo(installInfo);
   } catch (error) {
-    console.warn("getInstallInfo: keychain write failed (using in‑memory date only):", error.message);
+    console.warn("getInstallInfo: keychain write failed (using in-memory installInfo only):", error.message);
   }
   return installInfo;
 }
@@ -420,7 +432,7 @@ ipcMain.handle('getTemp', () => app.getPath('temp'));
 ipcMain.handle('isMac', () => isMac);
 ipcMain.handle('getAudio', () => path.join(__dirname.replace('app.asar', ''), 'Help', 'example.mp3'));
 ipcMain.handle('exitApplication', () => app.quit()); 
-ipcMain.handle('getInstallInfo', (_e, date) => getInstallInfo(date));
+ipcMain.handle('getInstallInfo', (_e, date, existingInfo) => getInstallInfo(date, existingInfo));
 
 let mainWindow;
 let workerWindow;

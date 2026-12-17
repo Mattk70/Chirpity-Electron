@@ -60,7 +60,7 @@ contextBridge.exposeInMainWorld("electron", {
   selectDirectory: (path) => ipcRenderer.invoke("selectDirectory", path),
   openDialog: (method, config) =>
     ipcRenderer.invoke("openFiles", method, config),
-  getInstallInfo: (date) => ipcRenderer.invoke("getInstallInfo", date),
+  getInstallInfo: (date, existingInfo) => ipcRenderer.invoke("getInstallInfo", date, existingInfo),
   getPath: () => ipcRenderer.invoke("getPath"),
   getAppPath: () => ipcRenderer.invoke("getAppPath"),
   getLocale: () => ipcRenderer.invoke("getLocale"),
