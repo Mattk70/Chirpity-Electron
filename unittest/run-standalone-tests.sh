@@ -77,6 +77,15 @@ else
     total_failed=$((total_failed + 1))
 fi
 
+echo -e "${CYAN}Running Image Cache Tests...${NC}"
+if node unittest/image-cache.test.js; then
+    echo -e "${GREEN}Image cache tests PASSED${NC}"
+    total_passed=$((total_passed + 1))
+else
+    echo -e "${RED}Image cache tests FAILED${NC}"
+    total_failed=$((total_failed + 1))
+fi
+
 echo -e "${CYAN}Running Config Migration Tests...${NC}"
 if node unittest/config-migration.test.js; then
     echo -e "${GREEN}Config migration tests PASSED${NC}"
