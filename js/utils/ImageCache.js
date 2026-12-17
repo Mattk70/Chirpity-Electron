@@ -1,19 +1,19 @@
 const fs = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
 const { NEW_TO_OLD_TAXONOMY } = require("./new_to_old_taxonomy.js");
 const OLD_TO_NEW_TAXONOMY = Object.fromEntries(
   Object.entries(NEW_TO_OLD_TAXONOMY).map(([newName, oldName]) => [oldName, newName])
 );
-const appData = process.platform === 'win32'
-    ? process.env.APPDATA
-    : process.platform === 'darwin'
-        ? path.join(os.homedir(), 'Library', 'Application Support')
-        : process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-const userData = path.join(appData, 'Chirpity');
 const imageJsonPath = path.resolve(__dirname, '..', '..', 'BirdNET3', 'imageData', 'avicommons-2025-filtered.json');
-const thumbnailDir = path.join(userData, 'thumbnails', 'cached');
 let imageJSON = null;
+
+function getThumbnailDirectory(userDataPath) {
+    if (typeof userDataPath !== 'string' || !userDataPath) {
+        throw new TypeError('A user data path is required to access the thumbnail cache');
+    }
+    return path.join(userDataPath, 'thumbnails', 'cached');
+}
+
 /**
  * Read the bundled lookup of image metadata by scientific name.
  * @returns {Promise<Object>} Parsed metadata, or an empty object if reading or parsing fails.
@@ -34,12 +34,13 @@ async function parseImageJSON() {
  * Download an AviCommons thumbnail and overwrite its file in the user thumbnail cache.
  *
  * @param {string} sciName - Exact scientific-name key in the bundled image metadata.
+ * @param {string} thumbnailDir - Thumbnail cache directory under the app's user data path.
  * @returns {Promise<Array>} Local JPEG path, license, and photographer, in that order.
  * @throws {Error} Rejects if source metadata is missing or the HTTP response is unsuccessful,
  * or if creating the cache directory, reading the response body, or writing the file fails.
  * @throws {TypeError} Rejects on a network failure after the original fetch error is caught.
  */
-async function getAviCommonsImage(sciName) {
+async function getAviCommonsImage(sciName, thumbnailDir) {
     imageJSON ??= await parseImageJSON();
 
     const candidates = [
@@ -88,12 +89,14 @@ async function getAviCommonsImage(sciName) {
  * metadata lookup fails. An existing file is downloaded again if metadata is not yet loaded.
  *
  * @param {string} sciName - Exact scientific-name key in the bundled image metadata.
+ * @param {string} userDataPath - App user data directory supplied by the main process.
  * @returns {Promise<Array>} Local JPEG path, license, and photographer, in that order.
  * @throws {Error} Rejects with download or cache-write errors from {@link getAviCommonsImage}.
  */
-async function retrieveThumbnail(sciName) {
+async function retrieveThumbnail(sciName, userDataPath) {
     sciName ??= OLD_TO_NEW_TAXONOMY[sciName] || NEW_TO_OLD_TAXONOMY[sciName] || sciName;
     imageJSON ??= await parseImageJSON();
+    const thumbnailDir = getThumbnailDirectory(userDataPath);
     const filePath = path.join(thumbnailDir, `${sciName}.jpg`);
 
     try {
@@ -101,7 +104,7 @@ async function retrieveThumbnail(sciName) {
         const {license, by} = imageJSON[sciName];
         return [filePath, license, by];
     } catch {
-        return await getAviCommonsImage(sciName);
+        return await getAviCommonsImage(sciName, thumbnailDir);
     }
 }
 

@@ -48,6 +48,18 @@ function copyFilesOnly(srcDir, destDir) {
     }
   }
 }
+
+// Update the userData path for portable app before resolving it below.
+if (process.env.PORTABLE_EXECUTABLE_DIR) {
+  app.setPath(
+    "userData",
+    path.join(process.env.PORTABLE_EXECUTABLE_DIR, "chirpity-data")
+  );
+  ipcMain.handle("getVersion", () => version + " (Portable)");
+} else {
+  ipcMain.handle("getVersion", () => version);
+}
+
 // // When dmg is installed over a pkg installation, the app crashes, so...
 const userData = app.getPath("userData");
 const CONFIG_FILE = path.join(userData, 'config.json');
@@ -653,17 +665,6 @@ if (!gotTheLock) {
 
 // This method will be called when Electron has finished loading
 app.whenReady().then(async () => {
-  // Update the userData path for portable app
-  if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    app.setPath(
-      "userData",
-      path.join(process.env.PORTABLE_EXECUTABLE_DIR, "chirpity-data")
-    );
-    ipcMain.handle("getVersion", () => version + " (Portable)");
-  } else {
-    ipcMain.handle("getVersion", () => version);
-  }
-
   // Clear the HTTP cache
   await session.defaultSession.clearCache();
   // Allow screen recording
