@@ -19,7 +19,7 @@ app.commandLine.appendSwitch("force-high-performance-gpu");
 app.commandLine.appendSwitch("xdg-portal-required-version", "4");
 app.commandLine.appendSwitch("enable-unsafe-webgpu");
 
-const isX11 = process.platform === 'linux' && !!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+const isX11 = process.platform === 'linux' && !!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY && !process.env.CI;
 if (isX11) {
   // WebGPU flags needed for X11, see https://github.com/gpuweb/gpuweb/wiki/Implementation-Status
   app.commandLine.appendSwitch("enable-features", "Vulkan,VulkanFromANGLE");
