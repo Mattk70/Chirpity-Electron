@@ -61,6 +61,7 @@ contextBridge.exposeInMainWorld("electron", {
   openDialog: (method, config) =>
     ipcRenderer.invoke("openFiles", method, config),
   getInstallInfo: (date, existingInfo) => ipcRenderer.invoke("getInstallInfo", date, existingInfo),
+  updateInstallUUID: (appId, installedAt) => ipcRenderer.invoke("updateInstallUUID", appId, installedAt),
   getPath: () => ipcRenderer.invoke("getPath"),
   getAppPath: () => ipcRenderer.invoke("getAppPath"),
   getLocale: () => ipcRenderer.invoke("getLocale"),

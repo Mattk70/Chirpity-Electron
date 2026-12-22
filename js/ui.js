@@ -13,7 +13,7 @@ import {
   trackEvent as _trackEvent,
 } from "./utils/tracking.js";
 import {plotTrainingHistory} from './components/charts.js';
-import { checkMembership } from "./utils/member.js";
+import { checkMembershipWithFallback } from "./utils/member.js";
 import { DOM } from "./utils/DOMcache.js";
 import { IUCNtaxonomy, IUCNCache } from "./utils/IUCNcache.js";
 import { XCtaxonomy as XCtaxon } from "./utils/XCtaxonomy.js";
@@ -2511,8 +2511,9 @@ window.onload = async () => {
     if (config.locale === "en_uk") config.locale = "en_GB";
   }
   const installDate = localStorage.getItem("installDate");
+  const configAppId = config.UUID;
   const {appId, installedAt} = await window.electron.getInstallInfo(installDate, {
-    appId: config.UUID,
+    appId: configAppId,
     installedAt: config.installedAt,
   });
   if (!installDate || ! isNaN(Number(installDate))) {
@@ -2526,9 +2527,10 @@ window.onload = async () => {
     } 
     localStorage.setItem("installDate", effectiveDate)
   }
-  // Keytar is canonical when it contains a valid install UUID.
+  // Persist reconciled identity so config recovery and portable installs retain it.
   config.UUID = appId;
   config.installedAt = installedAt;
+  updatePrefs("config.json", config);
   if (isTestEnv) console.log(`UUID: ${config.UUID}, `)
   // Attach an error event listener to the window object
   window.onerror = function (message, file, lineno, colno, error) {
@@ -2540,7 +2542,7 @@ window.onload = async () => {
   };
 
 
-  const isMember = await membershipCheck()
+  const isMember = await membershipCheck(configAppId)
     .catch(err => {console.error(err); return false});
   STATE.isMember = isMember;
 
@@ -9120,7 +9122,7 @@ export { config, displayLocationAddress, LOCATIONS, generateToast, checkCoords};
  *
  * @returns {Promise<boolean|undefined>} Resolves to `true` if the user is a member or within the trial period, `false` if not, or `undefined` if status cannot be determined and no valid cache exists.
  */
-async function membershipCheck() {
+async function membershipCheck(configAppId) {
   const twoWeeks = 14 * 24 * 60 * 60 * 1000; // "It's been two weeks since you looked at me..."
   const cachedStatus = localStorage.getItem("isMember") === 'true';
   config.debug && console.log('cached membership is', cachedStatus)
@@ -9186,8 +9188,22 @@ async function membershipCheck() {
 
   const MEMBERSHIP_API_ENDPOINT =
     await window.electron.MEMBERSHIP_API_ENDPOINT();
-  return await checkMembership(config.UUID, MEMBERSHIP_API_ENDPOINT)
-    .then(([isMember, level, expiresIn]) => {
+  return await checkMembershipWithFallback(
+    config.UUID,
+    configAppId,
+    MEMBERSHIP_API_ENDPOINT
+  ).then(async ({ uuid, membership, usedFallback }) => {
+      const [isMember, level, expiresIn] = membership;
+      if (usedFallback) {
+        config.UUID = uuid;
+        try {
+          await window.electron.updateInstallUUID(uuid, config.installedAt);
+        } catch (error) {
+          console.error("Failed to update the secure install UUID after membership verification:", error);
+        }
+        updatePrefs("config.json", config);
+      }
+
       if (isMember || inTrial) {
         if (expiresIn && expiresIn < 30) {
           generateToast({

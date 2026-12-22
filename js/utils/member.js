@@ -35,7 +35,7 @@ const REQUEST_TIMEOUT_MS = 5000;
  * @param {string} uuid - The UUID string to validate.
  * @returns {boolean} True if the string is a valid version 4 UUID; otherwise, false.
  */
-function isValidUUID(uuid) {
+export function isValidUUID(uuid) {
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   return uuidRegex.test(uuid);
 }
@@ -98,3 +98,34 @@ function isValidUUID(uuid) {
     throw error; // Preserve original error stack trace
    }
  }
+
+/**
+   * Check the secure-store UUID first, then try a different config UUID only if it
+   * is not registered as a member.
+   *
+   * @param {string} primaryUUID - UUID currently stored in keytar.
+   * @param {string} configUUID - UUID previously stored in config.json.
+   * @param {string} MEMBERSHIP_API_ENDPOINT - Membership validation endpoint.
+   * @returns {Promise<{uuid: string, membership: Array<*>, usedFallback: boolean}>}
+   */
+export async function checkMembershipWithFallback(
+    primaryUUID,
+    configUUID,
+    MEMBERSHIP_API_ENDPOINT
+) {
+    const primaryMembership = await checkMembership(primaryUUID, MEMBERSHIP_API_ENDPOINT);
+    if (
+      primaryMembership[0] !== false ||
+      !isValidUUID(configUUID) ||
+      configUUID.toLowerCase() === primaryUUID.toLowerCase()
+    ) {
+      return { uuid: primaryUUID, membership: primaryMembership, usedFallback: false };
+    }
+
+    const configMembership = await checkMembership(configUUID, MEMBERSHIP_API_ENDPOINT);
+    if (configMembership[0] === true) {
+      return { uuid: configUUID, membership: configMembership, usedFallback: true };
+    }
+
+    return { uuid: primaryUUID, membership: primaryMembership, usedFallback: false };
+}
