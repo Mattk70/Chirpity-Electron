@@ -95,6 +95,35 @@ async function run() {
     assert.deepEqual(checkedUUIDs, [primaryUUID]);
     assert.equal(unknownPrimary.usedFallback, false);
 
+    checkedUUIDs.length = 0;
+    global.fetch = async (_url, options) => {
+      const { uuid } = JSON.parse(options.body);
+      checkedUUIDs.push(uuid);
+      if (uuid === configUUID) throw new Error("config lookup failed");
+      return {
+        ok: true,
+        json: async () => ({ result: false, level: null, ExpiresIn: null }),
+      };
+    };
+    const fallbackFailure = await checkMembershipWithFallback(
+      primaryUUID,
+      configUUID,
+      "https://membership.invalid"
+    );
+    assert.deepEqual(checkedUUIDs, [primaryUUID, configUUID]);
+    assert.equal(fallbackFailure.uuid, primaryUUID);
+    assert.equal(fallbackFailure.usedFallback, false);
+    assert.equal(fallbackFailure.membership[0], false);
+
+    checkedUUIDs.length = 0;
+    const sameUUID = await checkMembershipWithFallback(
+      primaryUUID,
+      primaryUUID,
+      "https://membership.invalid"
+    );
+    assert.deepEqual(checkedUUIDs, [primaryUUID]);
+    assert.equal(sameUUID.uuid, primaryUUID);
+
     console.log("✓ checks config membership only after a negative keytar lookup");
   } finally {
     global.fetch = previousFetch;

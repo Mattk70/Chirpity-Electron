@@ -38,6 +38,17 @@ async function run() {
   assert.deepEqual(updated, { appId: configUUID, installedAt });
   assert.deepEqual(JSON.parse(reconciledStore.passwords.get(`${service}:${account}`)), updated);
 
+  const unreadableStore = createStore();
+  unreadableStore.getPassword = async () => {
+    throw new Error("keychain unavailable");
+  };
+  const recovered = await updateInstallUUID(unreadableStore, configUUID, installedAt);
+  assert.deepEqual(recovered, { appId: configUUID, installedAt });
+  assert.deepEqual(
+    JSON.parse(unreadableStore.passwords.get(`${service}:${account}`)),
+    recovered
+  );
+
   const restored = await getInstallInfo(createStore({ [`${service}:${account}`]: keytarEntry }));
   assert.equal(restored.appId, keytarUUID);
   assert.equal(restored.installedAt, installedAt);

@@ -122,7 +122,13 @@ export async function checkMembershipWithFallback(
       return { uuid: primaryUUID, membership: primaryMembership, usedFallback: false };
     }
 
-    const configMembership = await checkMembership(configUUID, MEMBERSHIP_API_ENDPOINT);
+    let configMembership;
+    try {
+      configMembership = await checkMembership(configUUID, MEMBERSHIP_API_ENDPOINT);
+    } catch (error) {
+      console.warn("Config UUID membership check failed; keeping the primary result:", error);
+      return { uuid: primaryUUID, membership: primaryMembership, usedFallback: false };
+    }
     if (configMembership[0] === true) {
       return { uuid: configUUID, membership: configMembership, usedFallback: true };
     }

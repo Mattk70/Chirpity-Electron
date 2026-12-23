@@ -114,7 +114,12 @@ async function updateInstallUUID(keytarStore, appId, installedAtFallback) {
   }
 
   let storedInfo = null;
-  const raw = await keytarStore.getPassword(SERVICE, ACCOUNT);
+  let raw = null;
+  try {
+    raw = await keytarStore.getPassword(SERVICE, ACCOUNT);
+  } catch (error) {
+    console.warn("updateInstallUUID: keychain read failed; using installedAt fallback:", error.message);
+  }
   if (raw) {
     try {
       storedInfo = JSON.parse(raw);
