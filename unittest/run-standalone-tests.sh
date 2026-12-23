@@ -95,6 +95,24 @@ else
     total_failed=$((total_failed + 1))
 fi
 
+echo -e "${CYAN}Running Install Info Tests...${NC}"
+if node unittest/install-info.test.js; then
+    echo -e "${GREEN}Install info tests PASSED${NC}"
+    total_passed=$((total_passed + 1))
+else
+    echo -e "${RED}Install info tests FAILED${NC}"
+    total_failed=$((total_failed + 1))
+fi
+
+echo -e "${CYAN}Running Membership Identity Tests...${NC}"
+if node unittest/member-identity.test.js; then
+    echo -e "${GREEN}Membership identity tests PASSED${NC}"
+    total_passed=$((total_passed + 1))
+else
+    echo -e "${RED}Membership identity tests FAILED${NC}"
+    total_failed=$((total_failed + 1))
+fi
+
 echo ""
 echo "======================================"
 echo "Overall Test Suite Results"

@@ -13,7 +13,7 @@ import {
   trackEvent as _trackEvent,
 } from "./utils/tracking.js";
 import {plotTrainingHistory} from './components/charts.js';
-import { checkMembership } from "./utils/member.js";
+import { checkMembershipWithFallback, isValidUUID } from "./utils/member.js";
 import { DOM } from "./utils/DOMcache.js";
 import { IUCNtaxonomy, IUCNCache } from "./utils/IUCNcache.js";
 import { XCtaxonomy as XCtaxon } from "./utils/XCtaxonomy.js";
@@ -2322,7 +2322,7 @@ async function setFontSizeScale(doNotScroll) {
 
 ////////// Store preferences //////////
 
-function updatePrefs(file, data) {
+async function updatePrefs(file, data) {
   scheduler.postTask(
     () => {
       try {
@@ -2330,8 +2330,10 @@ function updatePrefs(file, data) {
         //const hexData = utf8ToHex(jsonData); // Encode to hex
         const hexData = jsonData;
         fs.writeFileSync(p.join(appPath, file), hexData);
+        return true;
       } catch (error) {
         console.error(error);
+        return false;
       }
     },
     {
@@ -2511,10 +2513,32 @@ window.onload = async () => {
     if (config.locale === "en_uk") config.locale = "en_GB";
   }
   const installDate = localStorage.getItem("installDate");
+  const configAppId = config.UUID;
+  const pendingUUIDKey = "pendingInstallUUID";
+  const pendingUUID = localStorage.getItem(pendingUUIDKey);
   const {appId, installedAt} = await window.electron.getInstallInfo(installDate, {
-    appId: config.UUID,
+    appId: configAppId,
     installedAt: config.installedAt,
   });
+  let membershipUUID = appId;
+  if (
+    isValidUUID(configAppId) &&
+    isValidUUID(pendingUUID) &&
+    pendingUUID.toLowerCase() !== configAppId.toLowerCase() &&
+    appId.toLowerCase() === configAppId.toLowerCase()
+  ) {
+    membershipUUID = pendingUUID;
+  }
+  const identityPending =
+    isValidUUID(configAppId) &&
+    membershipUUID.toLowerCase() !== configAppId.toLowerCase();
+  if (identityPending) {
+    localStorage.setItem(pendingUUIDKey, membershipUUID);
+    config.UUID = configAppId;
+  } else {
+    localStorage.removeItem(pendingUUIDKey);
+    config.UUID = appId;
+  }
   if (!installDate || ! isNaN(Number(installDate))) {
     let effectiveDate = installedAt;
     if (installDate) {
@@ -2526,9 +2550,8 @@ window.onload = async () => {
     } 
     localStorage.setItem("installDate", effectiveDate)
   }
-  // Keytar is canonical when it contains a valid install UUID.
-  config.UUID = appId;
   config.installedAt = installedAt;
+  updatePrefs("config.json", config);
   if (isTestEnv) console.log(`UUID: ${config.UUID}, `)
   // Attach an error event listener to the window object
   window.onerror = function (message, file, lineno, colno, error) {
@@ -2540,7 +2563,7 @@ window.onload = async () => {
   };
 
 
-  const isMember = await membershipCheck()
+  const isMember = await membershipCheck(configAppId, membershipUUID, appId)
     .catch(err => {console.error(err); return false});
   STATE.isMember = isMember;
 
@@ -9120,7 +9143,7 @@ export { config, displayLocationAddress, LOCATIONS, generateToast, checkCoords};
  *
  * @returns {Promise<boolean|undefined>} Resolves to `true` if the user is a member or within the trial period, `false` if not, or `undefined` if status cannot be determined and no valid cache exists.
  */
-async function membershipCheck() {
+async function membershipCheck(configAppId, primaryUUID = config.UUID, keychainUUID = primaryUUID) {
   const twoWeeks = 14 * 24 * 60 * 60 * 1000; // "It's been two weeks since you looked at me..."
   const cachedStatus = localStorage.getItem("isMember") === 'true';
   config.debug && console.log('cached membership is', cachedStatus)
@@ -9186,8 +9209,30 @@ async function membershipCheck() {
 
   const MEMBERSHIP_API_ENDPOINT =
     await window.electron.MEMBERSHIP_API_ENDPOINT();
-  return await checkMembership(config.UUID, MEMBERSHIP_API_ENDPOINT)
-    .then(([isMember, level, expiresIn]) => {
+  return await checkMembershipWithFallback(
+    primaryUUID,
+    configAppId,
+    MEMBERSHIP_API_ENDPOINT
+  ).then(async ({ uuid, membership, usedFallback }) => {
+      const [isMember, level, expiresIn] = membership;
+      const identityPending =
+        isValidUUID(localStorage.getItem("pendingInstallUUID")) &&
+        uuid.toLowerCase() !== configAppId?.toLowerCase();
+      if (usedFallback || (identityPending && isMember === true)) {
+        config.UUID = uuid;
+        if (uuid.toLowerCase() !== keychainUUID.toLowerCase()) {
+          try {
+            await window.electron.updateInstallUUID(uuid, config.installedAt);
+          } catch (error) {
+            console.error("Failed to update the secure install UUID after membership verification:", error);
+          }
+        }
+        const configSaved = await updatePrefs("config.json", config);
+        if (configSaved) {
+          localStorage.removeItem("pendingInstallUUID");
+        }
+      }
+
       if (isMember || inTrial) {
         if (expiresIn && expiresIn < 30) {
           generateToast({
