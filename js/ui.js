@@ -2322,7 +2322,7 @@ async function setFontSizeScale(doNotScroll) {
 
 ////////// Store preferences //////////
 
-function updatePrefs(file, data) {
+async function updatePrefs(file, data) {
   scheduler.postTask(
     () => {
       try {
@@ -2330,8 +2330,10 @@ function updatePrefs(file, data) {
         //const hexData = utf8ToHex(jsonData); // Encode to hex
         const hexData = jsonData;
         fs.writeFileSync(p.join(appPath, file), hexData);
+        return true;
       } catch (error) {
         console.error(error);
+        return false;
       }
     },
     {
@@ -9225,8 +9227,10 @@ async function membershipCheck(configAppId, primaryUUID = config.UUID, keychainU
             console.error("Failed to update the secure install UUID after membership verification:", error);
           }
         }
-        updatePrefs("config.json", config);
-        localStorage.removeItem("pendingInstallUUID");
+        const configSaved = await updatePrefs("config.json", config);
+        if (configSaved) {
+          localStorage.removeItem("pendingInstallUUID");
+        }
       }
 
       if (isMember || inTrial) {
